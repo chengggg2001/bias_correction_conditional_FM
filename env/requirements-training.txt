@@ -1,0 +1,6 @@
+# Versions observed in C's lab environment; choose the PyTorch GPU build on B.
+torch==2.5.1
+numpy==1.26.4
+matplotlib==3.10.6
+# Optional: only needed for stream_afm_history_tensorboard.py
+# tensorboard==2.19.0

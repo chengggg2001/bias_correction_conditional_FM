@@ -1,0 +1,9 @@
+# Core training environment. Install GPU-compatible PyTorch separately on B.
+name: downscaling
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - numpy=1.26.4
+  - matplotlib=3.10.6
+  - pip

@@ -1,0 +1,30 @@
+# Local datasets and generated experiments
+/data/
+/runs/
+/experiment_*/
+/experience_*/
+/figures/
+/diagnostics/
+/logs/
+/checkpoints/
+*.npy
+*.npz
+*.nc
+*.pt
+*.pth
+*.ckpt
+*.log
+
+# Python / editors / local configuration
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.venv/
+.env
+.env.*
+!.env.example
+/configs/*.local.sh
+/.fix_*.py
+/.render_*.py
+.DS_Store

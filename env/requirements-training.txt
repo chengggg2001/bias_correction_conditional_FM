@@ -1,6 +1,7 @@
-# Versions observed in C's lab environment; choose the PyTorch GPU build on B.
-torch==2.5.1
+# Install the CUDA 12.8 PyTorch wheel first on the PRO 6000 cluster (see SLURM.md).
+torch==2.7.1
 numpy==1.26.4
 matplotlib==3.10.6
+cartopy==0.26.0
 # Optional: only needed for stream_afm_history_tensorboard.py
 # tensorboard==2.19.0

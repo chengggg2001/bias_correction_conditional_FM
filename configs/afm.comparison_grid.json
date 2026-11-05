@@ -1,0 +1,53 @@
+{
+  "project_dir": "..",
+  "arrays_dir": "data/arrays_1980_2022",
+  "output_root": "runs/comparison_001",
+  "sigma_ema_beta": 0.9,
+  "fixed_initial": {
+    "encoder_penalty_lambda": 0.0,
+    "velocity_dropout": [
+      0.0,
+      0.1,
+      0.2
+    ]
+  },
+  "learned_initial": {
+    "encoder_penalty_lambda": [
+      0.0,
+      0.2,
+      0.5,
+      1.0
+    ],
+    "encoder_dropout": [
+      0.0,
+      0.1
+    ],
+    "velocity_dropout": [
+      0.0,
+      0.1
+    ]
+  },
+  "common": {
+    "wrf_input": "wrf_regridded",
+    "wrf_rain_transform": "log",
+    "velocity_model": "cnn",
+    "encoder_base_channels": 16,
+    "velocity_base_channels": 64,
+    "depth": 4,
+    "epochs": 3000,
+    "batch_size": 32,
+    "num_workers": 4,
+    "train_time_samples": 8,
+    "learning_rate": 0.001,
+    "encoder_learning_rate": 0.001,
+    "lr_decay": "cosine",
+    "lr_min_ratio": 0.01,
+    "sigma_update_interval": 10000,
+    "fair_eval_interval": 1,
+    "mc_eval_samples": 8,
+    "seed": 42,
+    "sampler": "rk4",
+    "steps": 100,
+    "inference_next": true
+  }
+}

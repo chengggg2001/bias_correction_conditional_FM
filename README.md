@@ -6,6 +6,9 @@ large data arrays, checkpoints, and experiment outputs.
 
 ## Start here
 
+- [Slurm and account migration](docs/SLURM.md): clone/pull, rsync data, prepare maps, and submit the 41 experiments under basic or PI QoS.
+- [Evaluation criteria](docs/EVALUATION.md): per-location CRPS maps and full-year mean Energy Score.
+- `configs/afm.comparison_grid.json`: the current 41-run hyperparameter grid.
 - [Migration and GitHub guide](docs/MIGRATION.md): C → GitHub → B workflow.
 - [Dataset inventory](DATASET.md): actual arrays and training requirements.
 - `model/`: encoder and velocity model definitions.
@@ -18,7 +21,34 @@ Primary AFM entry points: `scripts/train_cnn_afm_mlp.py` and
 `scripts/infer_cnn_afm_mlp.py`. Legacy/baseline training entry points remain
 available to preserve existing experiment and checkpoint compatibility.
 Run Python commands from the repository root in the activated environment.
-The examples below use C's existing `lab` environment.
+The current PRO 6000 deployment uses Python 3.12 and PyTorch 2.7.1 with CUDA 12.8.
+
+## Current 41-run experiment grid
+
+| Initial mean | Velocity | Penalty lambda | Encoder dropout | Velocity dropout | Runs |
+| --- | --- | --- | --- | --- | ---: |
+| WRF | unconditional | 0 | n/a | 0, 0.1, 0.2 | 3 |
+| WRF | WRF-conditioned | 0 | n/a | 0, 0.1, 0.2 | 3 |
+| WRF encoder | unconditional | 0, 0.2, 0.5, 1 | 0, 0.1 | 0, 0.1 | 16 |
+| WRF encoder | WRF-conditioned | 0, 0.2, 0.5, 1 | 0, 0.1 | 0, 0.1 | 16 |
+| Zero | WRF-conditioned | 0 | n/a | 0, 0.1, 0.2 | 3 |
+
+All combinations use beta=0.9, maximum 3000 epochs, batch size 32, eight
+training time samples, and both learning rates 0.001 with cosine decay to
+0.00001. Train/validation MC evaluation is recomputed every epoch, with eight
+draws per field. Sigma updates remain every 10,000 optimizer steps.
+Post-training inference uses RK4 with 100 steps and 1000 members for all
+365 test dates in 2022, including dry days. Paths resolve inside the current
+checkout, so a different Linux account does not need Peter's home directory.
+
+```bash
+python scripts/run_afm_grid.py --dry-run
+python scripts/submit_afm_slurm.py --profile pi --prepare-only
+```
+
+The second command generates 41 individual sbatch files without submitting.
+Use `--profile basic` for the assistant's basic account; actual submission
+requires an account authorized for the selected Slurm profile.
 
 ## Five model comparisons
 
@@ -30,12 +60,12 @@ Only `initial=wrf_encoder` builds a learned encoder.
 
 ## AFM training and sampling controls
 
-Run commands from the project root with `conda run -n lab python`.
+Run commands from the project root with the training environment activated.
 
-- Training: `scripts/train_cnn_afm_mlp.py --train-time-samples 4` independently
-  samples four Uniform(0,1) times per (WRF, rainfall) pair. Each pair shares
+- Training: `scripts/train_cnn_afm_mlp.py --train-time-samples 8` independently
+  samples eight Uniform(0,1) times per (WRF, rainfall) pair. Each pair shares
   one encoder output and Gaussian-noise start. Velocity losses are averaged
-  over pairs and times; the encoder penalty is counted once. Default: 1.
+  over pairs and times; the encoder penalty is counted once. Default: 8.
   The velocity-network batch and activation memory scale with this count.
 - Inference: `scripts/infer_cnn_afm_mlp.py --checkpoint PATH --sampler rk4 --steps 10`.
   Supported methods: `euler` (default) and `rk4`, case insensitive.

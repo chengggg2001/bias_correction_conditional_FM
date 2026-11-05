@@ -99,7 +99,7 @@ def main() -> None:
     parser.add_argument("--velocity-depth", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=2)
-    parser.add_argument("--fair-eval-interval", type=int, default=10, help="Run expensive fair Monte Carlo train/validation evaluation every N epochs.")
+    parser.add_argument("--fair-eval-interval", type=int, default=1, help="Run fair Monte Carlo train/validation evaluation every N epochs; default recomputes every epoch.")
     parser.add_argument("--patience", type=int, help="Early-stopping patience; defaults to epochs + 1 to force every requested epoch.")
     parser.add_argument("--stop-on-sigma-plateau", action=argparse.BooleanOptionalAction, default=False, help="Optionally stop each run after scheduler sigma fails to make a meaningful new minimum for the requested number of updates.")
     parser.add_argument("--sigma-plateau-relative-threshold", type=float, default=0.005, help="Minimum relative scheduler-sigma decrease that counts as an improvement; 0.005 means 0.5%%.")

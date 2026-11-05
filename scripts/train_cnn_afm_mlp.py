@@ -22,7 +22,9 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, Subset
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+SOURCE_PROJECT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SOURCE_PROJECT_DIR))
+from lr_schedule import make_lr_scheduler, learning_rates, save_learning_rate_curve
 
 from model.UNet import NoSkipCNN, RainDataset, estimate_wrf_normalization, set_seed
 from model.UNet_wrf_regridded import GroupedUNetWRFRegridded, RegriddedRainDataset, UNetWRFRegridded
@@ -361,6 +363,12 @@ def estimate_cnn_rmse(encoder: nn.Module, loader: DataLoader, valid_mask: Tensor
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-project-dir", type=Path, default=SOURCE_PROJECT_DIR)
+    parser.add_argument("--lr-decay", choices=("none", "cosine"), default="cosine")
+    parser.add_argument("--lr-min-ratio", type=float, default=0.01,
+                        help="Final learning rate as a fraction of each parameter group's starting rate.")
+    parser.add_argument("--lr-decay-epochs", type=int,
+                        help="Cosine horizon; defaults to epochs for a new run and the saved horizon on resume.")
     parser.add_argument("--initial", type=str.lower, choices=("wrf", "wrf_encoder", "noise"), default="wrf_encoder",
                         help="Initial mean: WRF log-rain, learned encoder, or zero (pure noise).")
     parser.add_argument("--wrf-rain-transform", choices=("log", "standard"), default="log",
@@ -377,14 +385,14 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--profile-timing", action="store_true", help="Synchronize and time detailed stages; diagnostic runs only. Writes timings.jsonl.")
-    parser.add_argument("--train-time-samples", type=int, default=1, help="Independent Uniform(0,1) times per (WRF, rain) pair, sharing one noisy start. Velocity batch scales by this factor.")
+    parser.add_argument("--train-time-samples", type=int, default=8, help="Independent Uniform(0,1) times per (WRF, rain) pair, sharing one noisy start. Velocity batch scales by this factor.")
     parser.add_argument("--pin-memory", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--persistent-workers", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--prefetch-factor", type=int, default=2)
-    parser.add_argument("--sampler", type=str.lower, choices=("euler", "rk4"), default="euler", help="Sampler for --inference-next.")
-    parser.add_argument("--steps", type=int, default=32, help="Integration steps for --inference-next.")
-    parser.add_argument("--learning-rate", type=float, default=2e-4)
-    parser.add_argument("--encoder-learning-rate", type=float, default=1e-5)
+    parser.add_argument("--sampler", type=str.lower, choices=("euler", "rk4"), default="rk4", help="Sampler for --inference-next.")
+    parser.add_argument("--steps", type=int, default=100, help="Integration steps for --inference-next.")
+    parser.add_argument("--learning-rate", type=float, default=0.001)
+    parser.add_argument("--encoder-learning-rate", type=float, default=0.001)
     parser.add_argument("--hidden-size", type=int, default=1024)
     parser.add_argument("--depth", type=int, default=4)
     parser.add_argument("--velocity-dropout", dest="velocity_dropout", type=float, default=0.1, help="Dropout2d probability in the velocity network.")
@@ -406,11 +414,17 @@ def main() -> None:
     parser.add_argument("--fair-eval-samples", type=int, help="Fixed random training fields used for MC evaluation each epoch; overrides --fair-eval-fraction. Set 0 for all training samples.")
     parser.add_argument("--fair-eval-fraction", type=float, default=0.25, help="Training-split fraction used for MC evaluation when --fair-eval-samples is omitted.")
     parser.add_argument("--mc-eval-samples", type=int, default=8, help="Independent uniform t and Gaussian noise samples per field during MC evaluation.")
-    parser.add_argument("--fair-eval-interval", type=int, default=10, help="Run the expensive fair train/validation Monte Carlo evaluation every N epochs.")
+    parser.add_argument("--fair-eval-interval", type=int, default=1, help="Run train/validation Monte Carlo evaluation every N epochs; default recomputes every epoch.")
     parser.add_argument("--use-preprocessed-wrf", action=argparse.BooleanOptionalAction, default=True, help="For grouped regridded encoders, directly load the normalized zero-filled 35-channel training array.")
     parser.add_argument("--inference-next", action=argparse.BooleanOptionalAction, default=False, help="Run full 2022 heavy-rain inference from lowest_sigma.pt after training or early stopping.")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    if any(not math.isfinite(value) or value <= 0 for value in (args.learning_rate, args.encoder_learning_rate)):
+        parser.error("learning rates must be finite and positive")
+    if not math.isfinite(args.lr_min_ratio) or not 0 <= args.lr_min_ratio <= 1:
+        parser.error("--lr-min-ratio must be in [0, 1]")
+    if args.lr_decay_epochs is not None and args.lr_decay_epochs < 1:
+        parser.error("--lr-decay-epochs must be positive")
 
     if args.train_time_samples < 1 or args.steps < 1 or args.prefetch_factor < 1 or args.num_workers < 0 or args.batch_size < 1:
         parser.error("time samples, steps, prefetch factor and batch size must be positive; workers must be non-negative")
@@ -546,23 +560,36 @@ def main() -> None:
     velocity = (VelocityMLP(**velocity_config) if args.velocity_model == "mlp" else VelocityCNN(**velocity_config)).to(device)
     if resume_payload:
         velocity.load_state_dict(resume_payload["velocity_state"])
-    parameters: list[dict[str, object]] = [{"params": velocity.parameters(), "lr": args.learning_rate}]
+    parameters: list[dict[str, object]] = [{"params": velocity.parameters(), "lr": args.learning_rate, "name": "velocity"}]
     if not fixed:
-        parameters.append({"params": encoder.parameters(), "lr": args.encoder_learning_rate})
+        parameters.append({"params": encoder.parameters(), "lr": args.encoder_learning_rate, "name": "encoder"})
     optimizer = torch.optim.AdamW(parameters, weight_decay=1e-5)
+    saved_lr_config = (resume_payload or {}).get("lr_scheduler_config")
+    if (args.lr_decay_epochs is not None and saved_lr_config is not None
+            and args.lr_decay_epochs != saved_lr_config["epochs"]):
+        parser.error("--lr-decay-epochs differs from resumed checkpoint")
+    lr_scheduler, lr_scheduler_config = make_lr_scheduler(
+        optimizer, args.lr_decay, args.lr_decay_epochs or args.epochs,
+        args.lr_min_ratio, resume_payload,
+    )
     scaler = torch.amp.GradScaler(device.type, enabled=device.type == "cuda")
     if resume_payload and "optimizer_state" in resume_payload:
         optimizer.load_state_dict(resume_payload["optimizer_state"])
     if resume_payload and "scaler_state" in resume_payload:
         scaler.load_state_dict(resume_payload["scaler_state"])
+    if lr_scheduler is not None and resume_payload:
+        lr_scheduler.load_state_dict(resume_payload["lr_scheduler_state"])
     history_path = output_dir / "history.json"
     if resume_payload and history_path.is_file():
         history = json.loads(history_path.read_text(encoding="utf-8"))
     else:
         history = []
-    start_epoch = int(history[-1]["epoch"]) if history else int(resume_payload.get("epoch", 0) if resume_payload else 0)
-    elapsed_offset = float(history[-1]["elapsed_seconds"]) if history else float(resume_payload.get("elapsed_seconds", 0.0) if resume_payload else 0.0)
-    global_step = int(history[-1]["step"]) if history else int(resume_payload.get("global_step", 0) if resume_payload else 0)
+    start_epoch = int(resume_payload.get("epoch", 0)) if resume_payload else 0
+    # A selected checkpoint can predate the final history row; resume its own epoch and LR state.
+    if resume_payload:
+        history = [row for row in history if int(row["epoch"]) <= start_epoch]
+    elapsed_offset = float(resume_payload.get("elapsed_seconds", 0.0)) if resume_payload else 0.0
+    global_step = int(resume_payload.get("global_step", 0)) if resume_payload else 0
     best_val = min((float(row["val_total_loss"]) for row in history), default=float("inf"))
     start, stale_epochs = time.perf_counter(), 0
     if resume_payload:
@@ -604,6 +631,9 @@ def main() -> None:
             "checkpoint_selection": selection,
             "training_args": vars(args),
             "optimizer_state": optimizer.state_dict(),
+            "lr_scheduler_state": lr_scheduler.state_dict() if lr_scheduler is not None else None,
+            "lr_scheduler_config": lr_scheduler_config,
+            "learning_rates_next_epoch": learning_rates(optimizer),
             "scaler_state": scaler.state_dict(),
             "epoch": epoch,
             "global_step": global_step,
@@ -624,6 +654,7 @@ def main() -> None:
         print(f"[resume] checkpoint={resume_path} | completed_epoch={start_epoch} | global_step={global_step} | optimizer={optimizer_status} | new_epochs={args.epochs}", flush=True)
     print(f"[sigma] initial={sigma_z:.4f} log-rain units source={initial_sigma_source} | update_interval={args.sigma_update_interval} steps | beta={args.sigma_ema_beta:.3f}", flush=True)
 
+    print(f"[lr] mode={args.lr_decay} rates={learning_rates(optimizer)} config={lr_scheduler_config}", flush=True)
     sigma_updates: list[dict[str, float | int]] = list(resume_payload.get("sigma_updates", []) if resume_payload else [])
     sigma_plateau_streak = 0
     sigma_plateau_reached = False
@@ -632,6 +663,7 @@ def main() -> None:
     lowest_sigma_val = min((float(row["val_total_loss"]) for row in history if abs(float(row["sigma_z"]) - lowest_sigma) <= 1e-12), default=float("inf"))
     last_fair_metrics: tuple[float, float, float, float, float, float] | None = None
     for epoch in range(start_epoch + 1, start_epoch + args.epochs + 1):
+        epoch_learning_rates = learning_rates(optimizer)
         velocity.train()
         encoder.train(not fixed)
         train_sums = torch.zeros(3, device=device)
@@ -689,8 +721,17 @@ def main() -> None:
             fair_train_loss, fair_train_velocity_loss, fair_train_encoder_penalty, val_loss, val_velocity_loss, val_encoder_penalty = last_fair_metrics
         else:
             raise RuntimeError("No fair evaluation is available for this epoch")
+        # Step once after the epoch's optimizer updates; checkpoints store next-epoch rates.
+        if lr_scheduler is not None:
+            lr_scheduler.step()
         elapsed = elapsed_offset + (time.perf_counter() - start)
         history.append({"epoch": epoch, "step": global_step, "train_total_loss": train_loss, "val_total_loss": val_loss, "train_velocity_mse": train_velocity_loss, "val_velocity_mse": val_velocity_loss, "train_encoder_penalty": train_encoder_penalty, "val_encoder_penalty": val_encoder_penalty, "fair_train_total_loss": fair_train_loss, "fair_train_velocity_mse": fair_train_velocity_loss, "fair_train_encoder_penalty": fair_train_encoder_penalty, "fair_val_total_loss": val_loss, "fair_val_velocity_mse": val_velocity_loss, "fair_val_encoder_penalty": val_encoder_penalty, "fair_evaluated": fair_evaluated, "sigma_z": sigma_z, "elapsed_seconds": elapsed})
+        history[-1].update({
+            "learning_rate": epoch_learning_rates["velocity"],
+            "encoder_learning_rate": epoch_learning_rates.get("encoder"),
+            "learning_rates_next_epoch": learning_rates(optimizer),
+        })
+        print(f"[lr] epoch={epoch} used={epoch_learning_rates} next={learning_rates(optimizer)}", flush=True)
         with timings.measure("history.write"):
             write_history(history, output_dir / "history.json")
         evaluation_note = "fresh" if fair_evaluated else "cached"
@@ -723,9 +764,10 @@ def main() -> None:
     save_loss_curve(history, output_dir / "loss_curve.png")
     save_fair_evaluation_curve(history, output_dir / "fair_evaluation_curve.png")
     save_component_loss_curve(history, output_dir / "component_loss_curve.png")
+    save_learning_rate_curve(history, output_dir / "learning_rate_curve.png")
     print(f"Training complete | best_val_fm_mse={best_val:.6f} | lowest_sigma_z={lowest_sigma:.4f} | lowest_sigma_val_total={lowest_sigma_val:.6f}")
     if args.inference_next:
-        inference_script = Path(__file__).with_name("infer_cnn_afm_mlp.py")
+        inference_script = SOURCE_PROJECT_DIR / "scripts/infer_cnn_afm_mlp.py"
         checkpoint_path = output_dir / "lowest_sigma.pt"
         inference_dir = output_dir / "heavy_rain_inference_lowest_sigma"
         command = [

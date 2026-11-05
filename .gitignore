@@ -28,3 +28,7 @@ __pycache__/
 /.fix_*.py
 /.render_*.py
 .DS_Store
+
+# Local scheduler submissions and map caches
+/.slurm_submissions/
+/.cache/

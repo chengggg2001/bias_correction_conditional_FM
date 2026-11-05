@@ -9,6 +9,7 @@ from pathlib import Path
 
 
 CRITERIA = (
+    ("marginal_crps", "crps_spatial_mean", "wrf_crps_spatial_mean"),
     ("spatial_mse", "member_mse_median", "wrf_mse"),
     ("rainfall_energy_score", "energy_score", "wrf_energy_score"),
     ("variogram_score", "variogram_score", "wrf_variogram_score"),

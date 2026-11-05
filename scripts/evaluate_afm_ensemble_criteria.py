@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Evaluate cached AFM ensembles with rainfall, occurrence, and variogram scores."""
+"""Evaluate cached AFM ensembles with marginal CRPS maps and spatial scores."""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 from pathlib import Path
 
@@ -14,12 +15,18 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+from ensemble_crps import marginal_crps, save_crps_products
+
 
 def locate_day_directories(inference_dir: Path) -> list[Path]:
     """Support both legacy DATE/ and current inference_data/DATE/ layouts."""
     current_root = inference_dir / "inference_data"
     roots = (current_root, inference_dir) if current_root.is_dir() else (inference_dir,)
-    return sorted(path.parent for root in roots for path in root.glob("????-??-??/prediction_samples_valid.npy"))
+    by_date = {}
+    for root in roots:
+        for path in root.glob("????-??-??/prediction_samples_valid.npy"):
+            by_date.setdefault(path.parent.name, path.parent)
+    return [by_date[date] for date in sorted(by_date)]
 
 
 def build_pairs(mask: np.ndarray, lat: np.ndarray, lon: np.ndarray, cutoff: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -99,10 +106,12 @@ def save_distribution_plot(rows: list[dict[str, float | str]], output_path: Path
         (axes[0, 1], energy, "Energy score", "RMS energy score (mm day-1)", "#f58518"),
         (axes[1, 0], variogram, "Variogram score", "Corrected variogram score", "#54a24b"),
         (axes[1, 1], occurrence_energy, "Occurrence energy score", "Binary occurrence energy score", "#b279a2"),
+        (axes[1, 2], np.asarray([float(row["crps_spatial_mean"]) for row in rows]),
+         "Spatial mean marginal CRPS", "CRPS (mm/day)", "#e45756"),
     )
     for axis, values, title, xlabel, color in panels:
         axis.hist(values, bins="auto", color=color, edgecolor="white", alpha=0.9)
-        axis.axvline(np.median(values), color="black", linestyle="--", linewidth=1.5, label=f"median = {np.median(values):.4g}")
+        axis.axvline(np.mean(values), color="black", linestyle="--", linewidth=1.5, label=f"mean = {np.mean(values):.4g}")
         axis.set(title=title, xlabel=xlabel, ylabel="Test dates")
         axis.grid(axis="y", alpha=0.25)
         axis.legend()
@@ -111,7 +120,6 @@ def save_distribution_plot(rows: list[dict[str, float | str]], output_path: Path
     axes[0, 2].grid(alpha=0.25)
     colorbar = fig.colorbar(scatter, ax=axes[0, 2])
     colorbar.set_label(r"Median member MSE (mm day$^{-1}$)$^2$")
-    axes[1, 2].axis("off")
     fig.suptitle(f"AFM ensemble evaluation across {len(rows)} test dates", fontsize=17)
     fig.savefig(output_path, dpi=180)
     plt.close(fig)
@@ -129,12 +137,13 @@ def save_daily_bar_plot(rows: list[dict[str, float | str]], output_path: Path) -
         ("energy_score", "Energy score", "RMS energy score (mm day-1)", "#f58518"),
         ("variogram_score", "Variogram score", "Corrected variogram score", "#54a24b"),
         ("occurrence_energy_score", "Occurrence energy score", "Binary occurrence energy score", "#b279a2"),
+        ("crps_spatial_mean", "Spatial mean marginal CRPS", "CRPS (mm/day)", "#e45756"),
     )
-    fig, axes = plt.subplots(4, 1, figsize=(20, 17), sharex=True, constrained_layout=True)
+    fig, axes = plt.subplots(len(panels), 1, figsize=(20, 20), sharex=True, constrained_layout=True)
     for axis, (key, title, ylabel, color) in zip(axes, panels):
         values = [float(row[key]) for row in rows]
         axis.bar(positions, values, width=0.9, color=color, linewidth=0)
-        axis.axhline(float(np.median(values)), color="black", linestyle="--", linewidth=1.2, label=f"median = {np.median(values):.4g}")
+        axis.axhline(float(np.mean(values)), color="black", linestyle="--", linewidth=1.2, label=f"mean = {np.mean(values):.4g}")
         axis.set(title=title, ylabel=ylabel)
         axis.grid(axis="y", alpha=0.25)
         axis.legend()
@@ -157,11 +166,12 @@ def save_afm_vs_wrf_bar_plot(rows: list[dict[str, float | str]], output_path: Pa
         ("variogram_score", "wrf_variogram_score", "Variogram score: AFM ensemble vs. raw WRF", "Variogram score"),
         ("energy_score", "wrf_energy_score", "Energy score: AFM ensemble vs. raw WRF", "RMS energy score (mm day-1)"),
         ("occurrence_energy_score", "wrf_occurrence_energy_score", "Occurrence energy score: AFM ensemble vs. raw WRF", "Binary occurrence energy score"),
+        ("crps_spatial_mean", "wrf_crps_spatial_mean", "Marginal CRPS: AFM ensemble vs. raw WRF", "Spatial mean CRPS (mm/day)"),
     )
-    fig = plt.figure(figsize=(26, 17), constrained_layout=True)
-    grid = fig.add_gridspec(4, 2, width_ratios=(5.0, 1.15))
-    bar_axes = [fig.add_subplot(grid[row, 0]) for row in range(4)]
-    density_axes = [fig.add_subplot(grid[row, 1], sharey=bar_axes[row]) for row in range(4)]
+    fig = plt.figure(figsize=(26, 20), constrained_layout=True)
+    grid = fig.add_gridspec(len(panels), 2, width_ratios=(5.0, 1.15))
+    bar_axes = [fig.add_subplot(grid[row, 0]) for row in range(len(panels))]
+    density_axes = [fig.add_subplot(grid[row, 1], sharey=bar_axes[row]) for row in range(len(panels))]
     for axis, density_axis, (afm_key, wrf_key, title, ylabel) in zip(bar_axes, density_axes, panels):
         afm_values = np.asarray([float(row[afm_key]) for row in rows])
         wrf_values = np.asarray([float(row[wrf_key]) for row in rows])
@@ -185,30 +195,40 @@ def save_afm_vs_wrf_bar_plot(rows: list[dict[str, float | str]], output_path: Pa
     plt.close(fig)
 
 
-def main() -> None:
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inference-dir", type=Path, required=True, help="Inference root containing cached daily ensemble files.")
     parser.add_argument("--arrays-dir", type=Path, default=Path("data/arrays_1980_2022"))
     parser.add_argument("--output-dir", type=Path, help="Defaults to INFERENCE_DIR/evaluation_criteria.")
+    parser.add_argument("--split", choices=("train", "validation", "test", "all"), default="test", help="Only evaluate cached dates from this split; default is test=2022.")
     parser.add_argument("--degree-cutoff", type=float, default=0.25, help="Direct latitude/longitude Euclidean cutoff for variogram pairs.")
     parser.add_argument("--variogram-power", type=float, default=0.5)
     parser.add_argument("--energy-pairs", type=int, default=50_000, help="Random ordered ensemble pairs per date for the energy-score spread term.")
     parser.add_argument("--occurrence-threshold", type=float, default=0.0, help="Rainfall in mm/day must be above this value to count as occurrence=1.")
     parser.add_argument("--pair-chunk-size", type=int, default=4096)
     parser.add_argument("--max-dates", type=int, default=0, help="Limit chronological cached dates for a smoke test; 0 evaluates all dates.")
-    parser.add_argument("--reuse-afm-criteria", action="store_true", help="Reuse existing daily_criteria.csv AFM metrics and only add/recalculate raw-WRF baselines and plots.")
+    parser.add_argument("--reuse-afm-criteria", action="store_true", help="Reuse existing AFM MSE/ES/VS metrics; always calculate marginal CRPS and its maps.")
+    parser.add_argument("--crps-vmax", type=float, help="Fixed CRPS map color maximum in mm/day; default shares the full-range scale across all dates and both methods.")
     parser.add_argument("--seed", type=int, default=20261006)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.degree_cutoff <= 0.0 or args.variogram_power <= 0.0:
         parser.error("--degree-cutoff and --variogram-power must be positive")
     if args.energy_pairs < 1 or args.pair_chunk_size < 1:
         parser.error("--energy-pairs and --pair-chunk-size must be positive")
+    if args.crps_vmax is not None and (not np.isfinite(args.crps_vmax) or args.crps_vmax <= 0):
+        parser.error("--crps-vmax must be finite and positive")
 
     inference_dir = args.inference_dir.resolve()
     arrays_dir = args.arrays_dir.resolve()
     output_dir = (args.output_dir or inference_dir / "evaluation_criteria").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     day_dirs = locate_day_directories(inference_dir)
+    if args.split != "all":
+        bounds = {"train": ("1980-01-01", "2020-12-31"),
+                  "validation": ("2021-01-01", "2021-12-31"),
+                  "test": ("2022-01-01", "2022-12-31")}
+        lower, upper = bounds[args.split]
+        day_dirs = [day for day in day_dirs if lower <= day.name <= upper]
     if args.max_dates < 0:
         parser.error("--max-dates must be non-negative")
     if args.max_dates:
@@ -235,8 +255,12 @@ def main() -> None:
         print(f"[reuse] loaded AFM criteria for {len(existing_rows)} dates from {existing_csv}", flush=True)
 
     rows: list[dict[str, float | str]] = []
+    daily_crps, daily_wrf_crps = [], []
     for number, day_dir in enumerate(day_dirs, start=1):
         target = np.asarray(np.load(day_dir / "target_valid.npy", mmap_mode="r"), dtype=np.float32)
+        samples = np.asarray(np.load(day_dir / "prediction_samples_valid.npy", mmap_mode="r"), dtype=np.float32)
+        if samples.ndim != 2 or target.ndim != 1 or samples.shape[1] != len(target) or len(target) != int(mask.sum()):
+            raise ValueError(f"Unexpected cached ensemble shape in {day_dir}: samples={samples.shape}, target={target.shape}")
         date_index = date_to_index[day_dir.name]
         wrf = np.asarray(wrf_rain_all[date_index][mask], dtype=np.float32)
         has_existing = day_dir.name in existing_rows
@@ -244,9 +268,6 @@ def main() -> None:
         if has_existing:
             row = {key: (value if key == "date" else float(value)) for key, value in existing_rows[day_dir.name].items()}
         if not has_existing:
-            samples = np.asarray(np.load(day_dir / "prediction_samples_valid.npy", mmap_mode="r"), dtype=np.float32)
-            if samples.ndim != 2 or samples.shape[1] != len(target) or len(target) != int(mask.sum()):
-                raise ValueError(f"Unexpected cached ensemble shape in {day_dir}: samples={samples.shape}, target={target.shape}")
             member_mse = np.mean(np.square(samples - target[None, :]), axis=1)
             rng = np.random.default_rng(args.seed + number)
             row = {
@@ -259,11 +280,16 @@ def main() -> None:
                 "variogram_score": variogram_score(samples, target, pairs, weights, args.variogram_power, args.pair_chunk_size),
             }
         elif not reuse_existing:
-            samples = np.asarray(np.load(day_dir / "prediction_samples_valid.npy", mmap_mode="r"), dtype=np.float32)
-            if samples.ndim != 2 or samples.shape[1] != len(target) or len(target) != int(mask.sum()):
-                raise ValueError(f"Unexpected cached ensemble shape in {day_dir}: samples={samples.shape}, target={target.shape}")
             row["occurrence_energy_score"] = occurrence_energy_score(samples, target, args.occurrence_threshold, args.energy_pairs, np.random.default_rng(args.seed + number))
+        point_crps = marginal_crps(samples, target)
+        wrf_point_crps = np.abs(wrf.astype(np.float64) - target.astype(np.float64))
+        if not np.isfinite(wrf_point_crps).all():
+            raise ValueError(f"Nonfinite raw-WRF rainfall in {day_dir.name}")
+        daily_crps.append(point_crps)
+        daily_wrf_crps.append(wrf_point_crps)
         row.update({
+            "crps_spatial_mean": float(point_crps.mean()),
+            "wrf_crps_spatial_mean": float(wrf_point_crps.mean()),
             "wrf_mse": float(np.mean(np.square(wrf - target))),
             "wrf_energy_score": float(np.sqrt(np.mean(np.square(wrf - target)))),
             "wrf_occurrence_energy_score": float(np.sqrt(np.mean(((wrf > args.occurrence_threshold).astype(np.float32) - (target > args.occurrence_threshold).astype(np.float32)) ** 2))),
@@ -271,7 +297,7 @@ def main() -> None:
         })
         rows.append(row)
         action = "reuse" if reuse_existing else ("augment" if has_existing else "evaluate")
-        print(f"[{action}] {number}/{len(day_dirs)} {day_dir.name} | mse_median={float(row['member_mse_median']):.4f} | es={float(row['energy_score']):.4f} | occurrence_es={float(row['occurrence_energy_score']):.4f} | vs={float(row['variogram_score']):.6g}", flush=True)
+        print(f"[{action}] {number}/{len(day_dirs)} {day_dir.name} | crps={float(row['crps_spatial_mean']):.4f} | mse_median={float(row['member_mse_median']):.4f} | es={float(row['energy_score']):.4f} | occurrence_es={float(row['occurrence_energy_score']):.4f} | vs={float(row['variogram_score']):.6g}", flush=True)
 
     csv_path = output_dir / "daily_criteria.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
@@ -294,7 +320,33 @@ def main() -> None:
         "median_daily_wrf_occurrence_energy_score": float(np.median([float(row["wrf_occurrence_energy_score"]) for row in rows])),
         "median_daily_wrf_variogram_score": float(np.median([float(row["wrf_variogram_score"]) for row in rows])),
     }
+    evaluation_dates = [str(row["date"]) for row in rows]
+    expected_test_dates = np.arange("2022-01-01", "2023-01-01", dtype="datetime64[D]").astype(str).tolist()
+    summary.update({
+        "evaluation_dates": evaluation_dates,
+        "evaluation_split": args.split,
+        "date_set_sha256": hashlib.sha256("\n".join(evaluation_dates).encode()).hexdigest(),
+        "expected_test_dates": len(expected_test_dates),
+        "available_test_dates": int(np.count_nonzero((all_dates >= np.datetime64("2022-01-01")) &
+                                                      (all_dates <= np.datetime64("2022-12-31")))),
+        "complete_test_year": bool(expected_test_dates) and evaluation_dates == expected_test_dates,
+        "valid_locations": int(mask.sum()),
+        "crps_estimator": "empirical",
+        "crps_units": "mm/day",
+        "date_weighting": "equal",
+        "energy_score_distance": "RMS-scaled Euclidean",
+        "energy_score_estimator": "Monte Carlo over distinct ordered member pairs",
+        "code_files_sha256": {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+                              for name in (Path(__file__).name, "ensemble_crps.py")},
+        "mean_daily_crps": float(np.mean([float(row["crps_spatial_mean"]) for row in rows])),
+        "mean_daily_wrf_crps": float(np.mean([float(row["wrf_crps_spatial_mean"]) for row in rows])),
+    })
+    for key in ("energy_score", "occurrence_energy_score", "variogram_score",
+                "wrf_energy_score", "wrf_occurrence_energy_score", "wrf_variogram_score"):
+        summary[f"mean_daily_{key}"] = float(np.mean([float(row[key]) for row in rows]))
     (output_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    save_crps_products(output_dir / "crps", evaluation_dates, daily_crps, daily_wrf_crps,
+                       mask, lat, lon, vmax=args.crps_vmax)
     save_distribution_plot(rows, output_dir / "criteria_distribution.png")
     save_daily_bar_plot(rows, output_dir / "daily_criteria_bar.png")
     save_afm_vs_wrf_bar_plot(rows, output_dir / "afm_vs_wrf_daily_criteria_bar.png")
@@ -302,6 +354,7 @@ def main() -> None:
     print(f"[done] {output_dir / 'criteria_distribution.png'}", flush=True)
     print(f"[done] {output_dir / 'daily_criteria_bar.png'}", flush=True)
     print(f"[done] {output_dir / 'afm_vs_wrf_daily_criteria_bar.png'}", flush=True)
+    print(f"[mean] dates={len(rows)} | CRPS={summary['mean_daily_crps']:.6g} | Energy Score={summary['mean_daily_energy_score']:.6g} | complete_2022={summary['complete_test_year']}", flush=True)
 
 
 if __name__ == "__main__":

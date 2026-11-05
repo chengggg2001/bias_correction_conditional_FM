@@ -1,0 +1,46 @@
+{
+  "torch_version": "2.7.1+cu128",
+  "encoder_base_channels": 16,
+  "velocity_base_channels": 64,
+  "velocity_depth": 4,
+  "wrf_channels": 21,
+  "models": {
+    "encoder": {
+      "total_parameters": 120273,
+      "trainable_parameters": 120273,
+      "components": {
+        "encoder1": 5424,
+        "encoder2": 14016,
+        "bottleneck": 55680,
+        "decoder2": 36064,
+        "decoder1": 9072,
+        "head": 17
+      }
+    },
+    "non_conditional_velocity": {
+      "total_parameters": 116737,
+      "trainable_parameters": 116737,
+      "components": {
+        "stem": 1216,
+        "time_projection": 4288,
+        "network": 111233
+      }
+    },
+    "conditional_velocity": {
+      "total_parameters": 128833,
+      "trainable_parameters": 128833,
+      "components": {
+        "stem": 13312,
+        "time_projection": 4288,
+        "network": 111233
+      }
+    }
+  },
+  "experiment_totals": {
+    "wrf_condition_none": 116737,
+    "wrf_condition_wrf": 128833,
+    "noise_condition_wrf": 128833,
+    "wrf_encoder_condition_none": 237010,
+    "wrf_encoder_condition_wrf": 249106
+  }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate heavy-rain 2022 AFM ensembles and a coverage calibration curve."""
+"""Generate AFM ensembles for all 2022 test dates and evaluate probabilistic scores."""
 
 from __future__ import annotations
 
@@ -39,6 +39,22 @@ def fields(vectors: np.ndarray, mask: np.ndarray) -> np.ndarray:
 def log_rainfall_to_mm_day(values: np.ndarray, offset: float) -> np.ndarray:
     """Invert r = log(offset + rainfall) and keep rainfall non-negative."""
     return np.maximum(np.exp(values) - offset, 0.0).astype(np.float32)
+
+
+def select_split_indices(dates, target, split, date_selection="all", heavy_rain_threshold=30.0):
+    """Select the whole split, including dry days, unless heavy filtering is explicit."""
+    bounds = {
+        "train": ("1980-01-01", "2020-12-31"),
+        "validation": ("2021-01-01", "2021-12-31"),
+        "test": ("2022-01-01", "2022-12-31"),
+    }
+    if split not in bounds or date_selection not in ("all", "heavy"):
+        raise ValueError("Unknown inference split or date selection")
+    start, end = (np.datetime64(value) for value in bounds[split])
+    indices = np.flatnonzero((dates >= start) & (dates <= end))
+    if date_selection == "heavy":
+        indices = indices[np.max(target[indices], axis=1) > heavy_rain_threshold]
+    return indices
 
 
 @torch.no_grad()
@@ -202,23 +218,27 @@ def main() -> None:
     parser.add_argument("--steps", "--euler-steps", dest="steps", type=int, default=32)
     parser.add_argument("--sampler", type=str.lower, choices=("euler", "rk4"), default="euler")
     parser.add_argument("--sample-batch-size", type=int, default=128)
-    parser.add_argument("--heavy-rain-threshold", type=float, default=30.0)
-    parser.add_argument("--max-dates", type=int, default=0, help="Limit selected heavy-rain dates for a smoke test; 0 processes all dates.")
+    parser.add_argument("--date-selection", choices=("all", "heavy"), default="all", help="Default: every date in the split, including dry days. Use heavy to apply the rainfall threshold.")
+    parser.add_argument("--heavy-rain-threshold", type=float, default=30.0, help="Only applied with --date-selection heavy.")
+    parser.add_argument("--max-dates", type=int, default=0, help="Limit selected dates for a smoke test; 0 processes all dates.")
     parser.add_argument("--split", choices=("train", "validation", "test"), default="test", help="Date split: train=1980-2020, validation=2021, test=2022.")
     parser.add_argument("--random-dates", type=int, default=0, help="Randomly select this many eligible dates after thresholding; 0 retains all eligible dates.")
-    parser.add_argument("--dates", nargs="+", help="Explicit YYYY-MM-DD dates to infer after split and heavy-rain filtering.")
+    parser.add_argument("--dates", nargs="+", help="Explicit YYYY-MM-DD dates to infer after split/date selection.")
     parser.add_argument("--seed", type=int, default=42, help="Random-date selection seed.")
     parser.add_argument("--exclude-output-dates", action="store_true", help="Exclude dates that already have a directory in --output-dir before random sampling.")
     parser.add_argument("--output-dir", type=Path, help="Directory for inference products; defaults to checkpoint parent/heavy_rain_inference_2022.")
-    parser.add_argument("--evaluate-criteria", action=argparse.BooleanOptionalAction, default=True, help="After inference, calculate AFM-versus-raw-WRF MSE, energy, and variogram criteria.")
+    parser.add_argument("--evaluate-criteria", action=argparse.BooleanOptionalAction, default=True, help="After inference, calculate marginal CRPS maps and AFM-versus-raw-WRF MSE, energy, and variogram criteria.")
     parser.add_argument("--criteria-degree-cutoff", type=float, default=0.25, help="Direct lat/lon cutoff used by the variogram-score evaluator.")
     parser.add_argument("--criteria-variogram-power", type=float, default=0.5)
     parser.add_argument("--criteria-energy-pairs", type=int, default=50_000, help="Random ensemble-member pairs per date for energy-score evaluation.")
+    parser.add_argument("--criteria-crps-vmax", type=float, help="Optional shared maximum for CRPS map color scales (mm/day).")
     args = parser.parse_args()
     if min(args.steps, args.samples, args.sample_batch_size) < 1:
         parser.error("steps, samples and sample-batch-size must be positive")
     if args.samples < 5:
         parser.error("--samples must be at least 5 because the distribution plot displays five sample predictors")
+    if args.criteria_crps_vmax is not None and (not np.isfinite(args.criteria_crps_vmax) or args.criteria_crps_vmax <= 0):
+        parser.error("--criteria-crps-vmax must be finite and positive")
     arrays_dir, checkpoint_path = args.arrays_dir.resolve(), args.checkpoint.resolve()
     output_dir = args.output_dir.resolve() if args.output_dir else checkpoint_path.parent / "heavy_rain_inference_2022"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -252,14 +272,8 @@ def main() -> None:
     dates = np.load(arrays_dir / "dates.npy", mmap_mode="r")
     target_all = np.load(arrays_dir / "tccip_005_vector.npy", mmap_mode="r")
     wrf_rain_all = np.load(arrays_dir / "wrf_regridded_full_grid.npy", mmap_mode="r")
-    split_bounds = {
-        "train": ("1980-01-01", "2020-12-31"),
-        "validation": ("2021-01-01", "2021-12-31"),
-        "test": ("2022-01-01", "2022-12-31"),
-    }
-    start_date, end_date = (np.datetime64(value) for value in split_bounds[args.split])
-    split_indices = np.flatnonzero((dates >= start_date) & (dates <= end_date))
-    selected = split_indices[np.max(target_all[split_indices], axis=1) > args.heavy_rain_threshold]
+    selected = select_split_indices(dates, target_all, args.split,
+                                    args.date_selection, args.heavy_rain_threshold)
     if args.dates:
         requested_dates = set(args.dates)
         selected = np.asarray(
@@ -276,7 +290,7 @@ def main() -> None:
     if args.max_dates:
         selected = selected[:args.max_dates]
     if not len(selected):
-        raise ValueError("No dates matched the requested split and rainfall threshold.")
+        raise ValueError("No dates matched the requested split and date selection.")
     if encoder_model in ("wrf_regridded", "wrf_regridded_grouped"):
         if "wrf_normalization" in checkpoint:
             stats = {key: np.asarray(value, dtype=np.float32) for key, value in checkpoint["wrf_normalization"].items()}
@@ -300,7 +314,10 @@ def main() -> None:
     daily_coverage: list[np.ndarray] = []
     calibration_dates: list[str] = []
     exclusion_label = ", excluding existing dates" if args.exclude_output_dates else ""
-    subset_label = f"{args.split}, threshold>{args.heavy_rain_threshold:g}, seed={args.seed}{exclusion_label}" if args.random_dates else f"{args.split}, threshold>{args.heavy_rain_threshold:g}{exclusion_label}"
+    selection_label = "all dates" if args.date_selection == "all" else f"threshold>{args.heavy_rain_threshold:g}"
+    subset_label = f"{args.split}, {selection_label}{exclusion_label}"
+    if args.random_dates:
+        subset_label += f", seed={args.seed}"
     print(f"[setup] initial={initial} velocity_condition={checkpoint.get('velocity_condition', 'none')} encoder_model={encoder_model} velocity_model={velocity_model} dates={len(dataset)} ({subset_label}) samples={args.samples} steps={args.steps} noise_std={noise_std} log_rainfall={log_rainfall}", flush=True)
     for item in range(len(dataset)):
         wrf, target = dataset[item]
@@ -328,7 +345,7 @@ def main() -> None:
         calibration_dates.append(date)
         print(f"[inference] {item + 1}/{len(dataset)} {date}", flush=True)
     save_daily_calibration(np.stack(daily_coverage), levels, calibration_dates, plots_dir, data_dir, subset_label)
-    (data_dir / "metadata.json").write_text(json.dumps({"wrf_rain_transform": wrf_rain_transform, "initial": initial, "velocity_condition": checkpoint.get("velocity_condition", "none"), "samples": args.samples, "sampler": args.sampler, "steps": args.steps, "nfe": args.steps * (4 if args.sampler == "rk4" else 1), "euler_steps": args.steps if args.sampler == "euler" else None, "split": args.split, "random_dates": args.random_dates, "seed": args.seed, "heavy_rain_threshold": args.heavy_rain_threshold, "rain_transform": checkpoint.get("rain_transform", "identity"), "dates": [np.datetime_as_string(dates[i], unit="D") for i in selected]}, indent=2), encoding="utf-8")
+    (data_dir / "metadata.json").write_text(json.dumps({"wrf_rain_transform": wrf_rain_transform, "initial": initial, "velocity_condition": checkpoint.get("velocity_condition", "none"), "samples": args.samples, "sampler": args.sampler, "steps": args.steps, "nfe": args.steps * (4 if args.sampler == "rk4" else 1), "euler_steps": args.steps if args.sampler == "euler" else None, "split": args.split, "date_selection": args.date_selection, "random_dates": args.random_dates, "seed": args.seed, "heavy_rain_threshold": args.heavy_rain_threshold if args.date_selection == "heavy" else None, "rain_transform": checkpoint.get("rain_transform", "identity"), "dates": [np.datetime_as_string(dates[i], unit="D") for i in selected]}, indent=2), encoding="utf-8")
     if args.evaluate_criteria:
         evaluator = Path(__file__).with_name("evaluate_afm_ensemble_criteria.py")
         command = [
@@ -336,10 +353,13 @@ def main() -> None:
             str(evaluator),
             "--inference-dir", str(output_dir),
             "--arrays-dir", str(arrays_dir),
+            "--split", args.split,
             "--degree-cutoff", str(args.criteria_degree_cutoff),
             "--variogram-power", str(args.criteria_variogram_power),
             "--energy-pairs", str(args.criteria_energy_pairs),
         ]
+        if args.criteria_crps_vmax is not None:
+            command.extend(("--crps-vmax", str(args.criteria_crps_vmax)))
         print(f"[evaluation] starting AFM-versus-WRF criteria: {' '.join(command)}", flush=True)
         subprocess.run(command, check=True)
     print(f"[done] {output_dir}", flush=True)

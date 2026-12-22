@@ -1,0 +1,38 @@
+{
+  "schema": "log_rain_flow_experiment_v1",
+  "experiment": "log_flow_wrf_global",
+  "prior_type": "wrf_global",
+  "dataset_dir": "/home/peter102723/test/afm_grid_setup/datasets/log_flow_41ch_20261222",
+  "dataset_metadata_sha256": "79f3a9591c7318faae4e8173d44a21583c3c85e3a08bd31163fda770dc5b190f",
+  "rain_space": "log",
+  "rain_transform": "log(0.1+r)",
+  "velocity_condition": "wrf",
+  "velocity_config": {
+    "base_channels": 32,
+    "dropout": 0.1,
+    "condition_channels": 41
+  },
+  "sigma_scheduler": "disabled; prior covariance fixed by definition",
+  "training": {
+    "epochs": 3000,
+    "batch_size": 32,
+    "num_workers": 4,
+    "train_time_samples": 8,
+    "learning_rate": 0.001,
+    "weight_decay": 1e-05,
+    "lr_decay": "cosine",
+    "lr_min_ratio": 0.01,
+    "fair_eval_interval": 1,
+    "mc_eval_samples": 8,
+    "fair_train_fraction": 0.25,
+    "early_stop_patience": 100,
+    "seed": 42
+  },
+  "inference": {
+    "solver": "RK4",
+    "steps": 100,
+    "samples": 1000,
+    "chunk": 32
+  },
+  "output_dir": "/home/peter102723/test/afm_grid_setup/experiments/log_flow_20261222/runs/wrf_global"
+}

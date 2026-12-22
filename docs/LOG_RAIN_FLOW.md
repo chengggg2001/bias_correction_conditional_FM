@@ -90,6 +90,20 @@ previous setup (AdamW, lr 0.001, cosine, batch 32, up to 3000 epochs, seed 42);
 GPU memory and throughput still need measurement for this larger network.
 No Slurm submission is performed by data preparation or CPU preflight.
 
+To freeze the current clean Git revision and prepare both one-GPU jobs:
+
+```bash
+python scripts/submit_log_rain_flow.py
+```
+
+To push that revision and submit both prepared jobs from a login shell with
+GitHub and Slurm access, use `python scripts/submit_log_rain_flow.py --push --submit`.
+It records each accepted Job ID, skips previously submitted jobs on retry,
+and uses an archived source snapshot so later repo edits cannot change queued
+jobs. Resources: defq/basic_iss/basic_qos, one GPU, eight CPUs, 32 GB RAM and
+24 hours per job. These are training-only jobs; inference/evaluation follow
+separately. A different code revision requires a new experiment directory.
+
 Saved outputs are samples and physical targets. Full-year MSE, ES, VS,
 pointwise CRPS and marginal calibration still require the evaluation stage;
 the new inference script does not automatically run legacy evaluation tools.

@@ -32,3 +32,6 @@ __pycache__/
 # Local scheduler submissions and map caches
 /.slurm_submissions/
 /.cache/
+
+# Local paths generated for another account
+/local_configs/

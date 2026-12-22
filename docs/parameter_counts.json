@@ -1,46 +1,22 @@
 {
-  "torch_version": "2.7.1+cu128",
-  "encoder_base_channels": 16,
-  "velocity_base_channels": 64,
-  "velocity_depth": 4,
-  "wrf_channels": 21,
-  "models": {
-    "encoder": {
-      "total_parameters": 120273,
-      "trainable_parameters": 120273,
-      "components": {
-        "encoder1": 5424,
-        "encoder2": 14016,
-        "bottleneck": 55680,
-        "decoder2": 36064,
-        "decoder1": 9072,
-        "head": 17
-      }
-    },
-    "non_conditional_velocity": {
-      "total_parameters": 116737,
-      "trainable_parameters": 116737,
-      "components": {
-        "stem": 1216,
-        "time_projection": 4288,
-        "network": 111233
-      }
-    },
-    "conditional_velocity": {
-      "total_parameters": 128833,
-      "trainable_parameters": 128833,
-      "components": {
-        "stem": 13312,
-        "time_projection": 4288,
-        "network": 111233
-      }
-    }
+  "model": "LogRainVelocityUNet",
+  "data_schema": "log_rain_flow_full_grid_v2",
+  "torch_version_recorded": "2.7.1+cu128",
+  "input_channels": 43,
+  "wrf_condition_channels": 41,
+  "encoder_widths": [
+    32,
+    64,
+    128,
+    256
+  ],
+  "total_parameters": 2049697,
+  "trainable_parameters": 2049697,
+  "components": {
+    "encoders": 1185696,
+    "time_layers": 88480,
+    "decoders": 775488,
+    "output": 33
   },
-  "experiment_totals": {
-    "wrf_condition_none": 116737,
-    "wrf_condition_wrf": 128833,
-    "noise_condition_wrf": 128833,
-    "wrf_encoder_condition_none": 237010,
-    "wrf_encoder_condition_wrf": 249106
-  }
+  "historical_counts": "legacy/parameter_counts.json"
 }

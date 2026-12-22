@@ -5,6 +5,8 @@
 \usepackage[margin=2.2cm]{geometry}
 \usepackage{amsmath,amssymb,booktabs}
 \usepackage{xcolor,listings,enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
 \usepackage[hyphens]{url}
 \usepackage[colorlinks=true,linkcolor=blue!55!black,urlcolor=blue!55!black,citecolor=blue!55!black]{hyperref}
 \setlength{\emergencystretch}{3em}
@@ -14,7 +16,7 @@
   backgroundcolor=\color{black!3},aboveskip=0.8em,belowskip=0.8em}
 \newcommand{\E}{\mathbb{E}}
 \newcommand{\N}{\mathcal{N}}
-\newcommand{\codeversion}{6fdd4216c19587921f4cb048625c7444d2e9b114}
+\newcommand{\codeversion}{4cca39a8c5d76125028398b540e11141c5bd0e88}
 \title{WRF-Conditioned Flow Matching for Daily Rainfall Generation\\
 \large Methods, Initial-Distribution Experiments, and Reproduction Guide}
 \author{Research Progress Report for PI Discussion}
@@ -71,10 +73,10 @@ Test & 2022 & 365\\ \bottomrule
 \end{center}
 Tensors use height $H=80$ and width $W=60$, equivalent to a width-by-height
 size of $60\times80$. The fixed valid TCCIP domain is $S$, with
-$|S|=1412$. Losses and scores are computed on this domain. Current
-conditioning also uses only these locations; off-domain WRF context is not
-included. Outside the domain, value channels are zero and missingness
-channels are one.
+$|S|=1412$. Losses and scores are computed on this target-observed domain.
+WRF conditions retain all 4800 grid cells, including valid sea information
+outside $S$. WRF missingness is determined independently for each variable;
+absence of a TCCIP target does not make its WRF conditions missing.
 
 \subsection{Rainfall transformation}
 Both WRF and TCCIP daily rainfall use
@@ -84,13 +86,17 @@ Both WRF and TCCIP daily rainfall use
 \end{equation}
 The nugget is fixed at $0.1$. Rainfall is not additionally standardized,
 and zeros are not randomized in the current baseline. The WRF rainfall
-channel is taken directly from the prepared daily-accumulation array;
-no additional factor of 24 is applied. Rainfall remains in physical units
-on disk and is log-transformed once by the loader.
+channel is taken directly from the physical daily-accumulation array;
+no additional factor of 24 is applied. Unchanged physical rainfall arrays
+are retained for audit and evaluation, while model-ready WRF and TCCIP
+arrays already store Equation~\eqref{eq:transform}. The full-grid loader
+returns them without applying a second log transform. Both physical
+products are treated as daily accumulations in mm/day; the original
+accumulation-window and time-zone alignment still needs verification.
 
 \subsection{Other WRF variables and missingness}
-For each of the other 20 WRF variables, training-only observed values on
-valid locations determine a mean $\mu_j$ and population standard deviation
+For each of the other 20 WRF variables, training-only observed values
+across the complete 4800-cell WRF grid determine a mean $\mu_j$ and population standard deviation
 $a_j$. With missingness indicator $m_{djs}=1$ for a missing raw value,
 \[
  v_{djs}=\begin{cases}
@@ -116,10 +122,16 @@ mask $m^{\mathrm{TCCIP}}=1-\mathbf{1}_S$ has one for missing/out-of-domain
 cells; it does not depend on unknown daily test observations. Time $t$
 is supplied separately through embeddings.
 
-On disk, WRF conditions have shape $[15706,41,1412]$. The loader reconstructs
-$[B,41,80,60]$ tensors. The state and domain mask are concatenated dynamically
-during training or integration, rather than storing a 43-channel array
-that includes the observed target.
+On disk, WRF conditions have shape $[15706,41,80,60]$, retaining the full
+spatial grid, including valid WRF information at locations without TCCIP
+observations. The loader directly returns $[B,41,80,60]$ tensors without
+applying the TCCIP availability mask to the WRF conditions. Missingness
+indicators are determined separately for each WRF variable from its raw
+values. During training or ODE integration, the current log-rainfall state
+$x_t$ and the TCCIP missingness mask are concatenated with these conditions
+to form a $[B,43,80,60]$ model input. The observed TCCIP target is not supplied
+as a forecasting condition; its availability mask determines which locations
+contribute to the training loss and evaluation.
 
 \section{Initial Distributions}
 Let $x_1=T(y_d)\in\mathbb{R}^{1412}$ and
@@ -186,21 +198,75 @@ induce different regression targets and scales, their absolute FM validation
 losses alone do not rank predictive quality; final forecast scores are needed.
 
 \section{Velocity Architecture and Optimization}
-\begin{center}
-\begin{tabular}{lrr}
-\toprule
-Stage & Spatial size & Channels\\ \midrule
-Input & $80\times60$ & 43\\
-Encoder 0 & $80\times60$ & 32\\
-Encoder 1 & $40\times30$ & 64\\
-Encoder 2 & $20\times15$ & 128\\
-Encoder 3 & $10\times7$ & 256\\
-Decoder 2 & $20\times15$ & 128\\
-Decoder 1 & $40\times30$ & 64\\
-Decoder 0 & $80\times60$ & 32\\
-Velocity head & $80\times60$ & 1\\ \bottomrule
-\end{tabular}
-\end{center}
+Figure~\ref{fig:velocity-unet} summarizes the velocity network. Spatial
+resolution decreases along the encoder and is restored along the decoder;
+the numbers inside each block denote height, width, and feature channels.
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  block/.style={draw,rounded corners=2pt,align=center,
+    text width=2.65cm,minimum height=1.05cm,inner sep=4pt},
+  enc/.style={block,draw=blue!60!black,fill=blue!8},
+  dec/.style={block,draw=orange!65!black,fill=orange!12},
+  flow/.style={-{Latex[length=2mm]},thick},
+  skip/.style={-{Latex[length=2mm]},thick,dashed,draw=blue!60!black},
+  timeflow/.style={-{Latex[length=1.7mm]},dotted,thick,draw=green!40!black}
+]
+\node[block,fill=black!4] (input) at (0,2.1)
+  {Input: $[x_t,m^{\mathrm{TCCIP}},c_d]$\\$80\times60\times43$};
+\node[enc] (e0) at (0,0)
+  {Encoder 0\\$80\times60\times32$\\$+\,e_0(t)$};
+\node[enc] (e1) at (0,-2.1)
+  {Encoder 1\\$40\times30\times64$\\$+\,e_1(t)$};
+\node[enc] (e2) at (0,-4.2)
+  {Encoder 2\\$20\times15\times128$\\$+\,e_2(t)$};
+\node[block,draw=violet!70!black,fill=violet!10] (e3) at (3.75,-6.3)
+  {Encoder 3 / bottleneck\\$10\times7\times256$\\$+\,e_3(t)$};
+\node[dec] (d2) at (7.5,-4.2)
+  {Decoder 2\\$20\times15\times128$};
+\node[dec] (d1) at (7.5,-2.1)
+  {Decoder 1\\$40\times30\times64$};
+\node[dec] (d0) at (7.5,0)
+  {Decoder 0\\$80\times60\times32$};
+\node[block,fill=black!4] (head) at (7.5,2.1)
+  {Velocity head: $1\times1$ Conv\\$80\times60\times1$};
+\node[align=center] (output) at (7.5,3.4)
+  {$u_\theta(x_t,t,c_d,m^{\mathrm{TCCIP}})$};
+
+\draw[flow] (input) -- (e0);
+\draw[flow] (e0) -- node[right,align=left]{Average pool\\$2\times2$} (e1);
+\draw[flow] (e1) -- node[right,align=left]{Average pool\\$2\times2$} (e2);
+\draw[flow] (e2.south) -- (0,-6.3)
+  node[pos=0.5,right,align=left]{Average pool\\$2\times2$} -- (e3.west);
+\draw[flow] (e3.east) -- (7.5,-6.3) --
+  node[pos=0.5,right,align=left]{Resize + concat\\then ConvBlock} (d2.south);
+\draw[flow] (d2) -- node[right,align=left]{Resize + concat\\then ConvBlock} (d1);
+\draw[flow] (d1) -- node[right,align=left]{Resize + concat\\then ConvBlock} (d0);
+\draw[flow] (d0) -- (head);
+\draw[flow] (head) -- (output);
+\draw[skip] (e0.east) -- node[above]{Skip: concatenate} (d0.west);
+\draw[skip] (e1.east) -- node[above]{Skip: concatenate} (d1.west);
+\draw[skip] (e2.east) -- node[above]{Skip: concatenate} (d2.west);
+
+\node[block,text width=1.65cm,draw=green!40!black,fill=green!7]
+  (time) at (-3.7,-3.15)
+  {Time $t$\\Four separate MLPs\\$e_\ell(t)\in\mathbb{R}^{C_\ell}$};
+\draw[dotted,thick,draw=green!40!black] (time.east) -- (-2.15,-3.15);
+\draw[dotted,thick,draw=green!40!black] (-2.15,0) -- (-2.15,-7.55);
+\draw[timeflow] (-2.15,0) -- (e0.west);
+\draw[timeflow] (-2.15,-2.1) -- (e1.west);
+\draw[timeflow] (-2.15,-4.2) -- (e2.west);
+\draw[timeflow] (-2.15,-7.55) -- (3.75,-7.55) -- (e3.south);
+\end{tikzpicture}
+\caption{Time-conditioned CNN encoder--decoder for the velocity field.
+Each encoder output receives an additive, spatially broadcast time
+embedding. Dashed arrows carry skip features for concatenation after
+bilinear resizing. A ConvBlock contains two $3\times3$ convolutions, each
+followed by GroupNorm and GELU, and a final dropout layer. The decoder
+returns a single-channel velocity on the original grid.}
+\label{fig:velocity-unet}
+\end{figure}
 Each block contains two $3\times3$ convolutions, GroupNorm, GELU, and dropout.
 Average pooling downsamples features. Bilinear interpolation restores each
 skip connection's exact spatial size before concatenation, including the
@@ -321,15 +387,17 @@ and settings must be aligned with the new outputs before final reporting.
 \begin{tabular}{lll}
 \toprule
 Experiment & Slurm Job ID & Status at recorded check\\ \midrule
-WRF-based informative & 65032 & Training started\\
-Standard Gaussian uninformative & 65033 & Training started\\ \bottomrule
+WRF-based informative & 65036 & Training started\\
+Standard Gaussian uninformative & 65037 & Training started\\ \bottomrule
 \end{tabular}
 \end{center}
-Both jobs use code revision \texttt{6fdd421}. At the recorded check on
-December 22, 2026, at 14:53 Taipei time, both logs had reached epoch 9 and
-both error logs were empty. This is a dated snapshot, not proof of completed
-training. Five automated tests and real-data forward/backward, checkpoint
-reload, and short RK4 checks passed for the new implementation.
+Both jobs use code revision \texttt{4cca39a}. At the recorded check on
+December 22, 2026, local run records indicated ongoing training with
+saved epoch histories. The earlier land-only jobs 65032 and 65033 were
+replaced; their absence from the active queue was confirmed before the
+new jobs were submitted. This is a dated snapshot, not proof of completed
+training. Eight automated tests and real-data forward/backward, checkpoint
+reload, and short RK4 checks passed for the full-grid implementation.
 
 For context, historical full-year experiments reported:
 \begin{center}
@@ -356,13 +424,13 @@ Both running experiments use commit
 \begin{center}\small\texttt{\codeversion}\end{center}
 \noindent
 Fixed-version link:
-\url{https://github.com/chengggg2001/bias_correction_conditional_FM/tree/6fdd4216c19587921f4cb048625c7444d2e9b114}.
+\url{https://github.com/chengggg2001/bias_correction_conditional_FM/tree/4cca39a8c5d76125028398b540e11141c5bd0e88}.
 Repository access may require permission. Data arrays and checkpoints are
 not distributed through GitHub and must be obtained separately.
 \begin{lstlisting}
 git clone https://github.com/chengggg2001/bias_correction_conditional_FM.git
 cd bias_correction_conditional_FM
-git checkout 6fdd4216c19587921f4cb048625c7444d2e9b114
+git checkout 4cca39a8c5d76125028398b540e11141c5bd0e88
 \end{lstlisting}
 
 \subsection{CPU tests without research data}
@@ -378,22 +446,24 @@ integration. GPU training requires an appropriate PyTorch build for the
 local CUDA and driver environment.
 
 \subsection{Data preparation and real-data preflight}
-Request the complete prepared \path{log_flow_41ch_20261222/} directory,
+Request the complete prepared \path{log_flow_full_grid_20261222/} directory,
 including metadata, conditions, TCCIP observations, splits, normalization,
 and coordinates. The code verifies file SHA-256 and metadata hashes.
-Rebuilding requires the existing validated daily-accumulation base dataset
-and original unfilled WRF array. This repository does not contain a complete
+Rebuilding requires the original complete-grid WRF predictors, the physical
+daily WRF array, dates, TCCIP observations, mask, and coordinates in the
+source array directory. This repository does not contain a complete
 raw-NetCDF-to-prepared-data reconstruction pipeline.
 \begin{lstlisting}
-python scripts/prepare_log_rain_flow_data.py \
-  --base-dir /path/to/daily_accumulation_20261204 \
-  --raw-wrf /path/to/wrf_21ch_xesmf_bilinear_float16.npy \
-  --output-dir /path/to/NEW_log_flow_41ch
+python scripts/prepare_full_grid_log_flow_data.py \
+  --source-dir /path/to/arrays_1980_2022 \
+  --output-dir /path/to/NEW_full_grid_dataset
+python scripts/audit_full_grid_log_flow_data.py \
+  --dataset-dir /path/to/NEW_full_grid_dataset
 \end{lstlisting}
 Skip rebuilding when using the prepared data package. To adapt both
 configurations to local paths without editing versioned configurations:
 \begin{lstlisting}
-export FLOW_DATA=/absolute/path/to/log_flow_41ch_20261222
+export FLOW_DATA=/absolute/path/to/log_flow_full_grid_20261222
 export FLOW_RUNS=/absolute/path/to/my_log_flow_runs
 python - <<'PY'
 import hashlib, json, os
@@ -401,10 +471,13 @@ from pathlib import Path
 data = Path(os.environ['FLOW_DATA']).resolve()
 runs = Path(os.environ['FLOW_RUNS']).resolve()
 Path('local_configs').mkdir(exist_ok=True)
+meta = json.loads((data/'metadata.json').read_text())
+assert meta['schema'] == 'log_rain_flow_full_grid_v2'
 digest = hashlib.sha256((data/'metadata.json').read_bytes()).hexdigest()
 for prior in ('wrf_global', 'uninformative'):
     config = json.loads(Path(f'configs/log_flow_{prior}.json').read_text())
-    config.update(dataset_dir=str(data), dataset_metadata_sha256=digest,
+    config.update(dataset_dir=str(data), dataset_schema=meta['schema'],
+                  dataset_metadata_sha256=digest,
                   output_dir=str(runs/prior))
     Path(f'local_configs/{prior}.json').write_text(json.dumps(config, indent=2))
 PY
@@ -462,13 +535,13 @@ necessary after generation.
 \section{Monitoring the Current Jobs}
 Current experiment directory:
 \begin{lstlisting}
-/home/peter102723/test/afm_grid_setup/experiments/log_flow_20261222_synced
+/home/peter102723/test/afm_grid_setup/experiments/log_flow_full_grid_20261222
 \end{lstlisting}
 \begin{lstlisting}
-squeue -j 65032,65033
-cd /home/peter102723/test/afm_grid_setup/experiments/log_flow_20261222_synced
-tail -n 50 -f logs/lf_informative_65032.out logs/lf_uninformative_65033.out
-tail -n 50 logs/lf_informative_65032.err logs/lf_uninformative_65033.err
+squeue -j 65036,65037
+cd /home/peter102723/test/afm_grid_setup/experiments/log_flow_full_grid_20261222
+tail -n 50 -f logs/lff_informative_65036.out logs/lff_uninformative_65037.out
+tail -n 50 logs/lff_informative_65036.err logs/lff_uninformative_65037.err
 \end{lstlisting}
 Pressing \texttt{Ctrl+C} stops log viewing without canceling training.
 The experiment directory stores \path{submission_state.json}, configs,

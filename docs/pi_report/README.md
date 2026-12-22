@@ -1,23 +1,21 @@
-# PI report (Traditional Chinese)
+# English PI report
 
-`main.tex` is a self-contained methods and progress report for the two current
-log-rainfall Flow Matching experiments. It includes the GitHub repository and
-the exact training revision `6fdd4216c19587921f4cb048625c7444d2e9b114`, as well as
-separate instructions for CPU tests, data preparation, Slurm training and
-inference. Data and checkpoints are not distributed in Git.
+`main.tex` documents the full-grid WRF-conditioned log-rainfall experiments.
+It includes a TikZ architecture diagram, methods, evaluation definitions,
+GitHub links and CPU/data/Slurm reproduction examples. The training source
+is fixed at `4cca39a8c5d76125028398b540e11141c5bd0e88` (jobs 65036/65037).
+Documentation changes do not modify running code snapshots. Predictive
+results remain pending; dates and progress statements are snapshots.
 
-Compile with XeLaTeX twice:
+Paste the complete main.tex into an Overleaf project and use pdfLaTeX or
+XeLaTeX. TikZ, amsmath, booktabs and standard packages are required; no external
+figures, CJK fonts, BibTeX files or shell-escape are needed. Locally:
 
 ```bash
-xelatex -interaction=nonstopmode -halt-on-error main.tex
-xelatex -interaction=nonstopmode -halt-on-error main.tex
+pdflatex -interaction=nonstopmode -halt-on-error main.tex
+pdflatex -interaction=nonstopmode -halt-on-error main.tex
 ```
 
-Alternatively, upload `main.tex` to a blank Overleaf project, select XeLaTeX and
-compile. It uses `ctexart` with the TeX-distributed Fandol fonts. No external
-figures, custom fonts, BibTeX database or shell-escape are required.
-
-The editing environment has no TeX compiler, so no compiled PDF or successful
-TeX compilation is claimed. This report records a dated training snapshot;
-new-model predictive results remain pending. Later documentation revisions do
-not change the source archive used by the already submitted jobs.
+The current editing environment has no available TeX compiler or connected
+compiler session. Structural checks are possible, but a successful PDF
+compilation is not claimed. Data and checkpoints are transferred separately.

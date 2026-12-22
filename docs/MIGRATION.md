@@ -1,125 +1,92 @@
-# GitHub and workstation migration
+# Reproduce the current workflow on another machine
 
-## Layout
-
-- A (iMac): SSH/remote editor client.
-- C (current workstation): source code, arrays, existing experiment artifacts.
-- GitHub private repository: code, configuration examples, documentation.
-- B (computing center): clone code on persistent storage; place arrays/results
-  on storage accessible to GPU compute nodes. Follow center storage policies.
-
-The existing datasets and experiment directories stay in place on C.
-`.gitignore` excludes them from version control. Hidden one-off repair/render
-scripts also remain locally and are excluded. No files need to be deleted
-before uploading the code. `output_notebook.ipynb` is a small legacy notebook.
-
-## Environment on B
-
-Activate the center's required modules/Conda installation first. Then:
+## 1. Obtain the code
 
 ```bash
-conda env create -f environment.yml
-conda activate downscaling
+git clone https://github.com/chengggg2001/bias_correction_conditional_FM.git
+cd bias_correction_conditional_FM
 ```
 
-Install the center-compatible GPU build of PyTorch. C currently uses Python
-3.12.12, PyTorch 2.5.1, NumPy 1.26.4, and Matplotlib 3.10.6. The core environment
-file intentionally leaves the PyTorch/CUDA build to B's GPU/driver setup.
-`env/requirements-training.txt` records core package versions, not a full
-cross-platform lockfile. A plain pip installation may select a build unsuitable
-for B, so follow the center's PyTorch installation guidance.
+Use main for current documentation. For the exact full-grid training source,
+checkout `4cca39a8c5d76125028398b540e11141c5bd0e88`. A private repository needs
+an authorized GitHub account. Data and checkpoints are not included in Git.
 
-Training with prepared arrays needs NumPy, Matplotlib, and PyTorch.
-TensorBoard is optional for its logging script. Regridding additionally needs
-xarray, xESMF and ESMF; set up a separate preprocessing environment if needed.
-C's full `lab` environment contains unrelated packages and local editable
-installs, so copying its unfiltered `pip freeze` is not portable.
+## 2. CPU check without data
 
-## Check the code upload on C
-
-From the repository root:
+Use Python 3.12; recorded core versions are torch=2.7.1, numpy=1.26.4 and
+matplotlib=3.10.6. Install a suitable PyTorch build for your hardware.
 
 ```bash
-git status --short --untracked-files=all
-git add .
-git diff --cached --stat
+python -m unittest discover -s tests -p 'test_*log*flow*.py' -v
 ```
 
-Inspect the staged paths before committing: no data, credentials, model weights,
-or experiment outputs should be included. If correct:
+## 3. Transfer the complete prepared dataset
+
+Obtain `log_flow_full_grid_20261222/`, including all arrays, normalization,
+splits and metadata described in [DATASET.md](../DATASET.md). Transfer it
+separately to storage visible to compute nodes. Its condition tensor is
+`[15706,41,80,60]`; do not transfer the older land-only dataset by mistake.
+
+Adapt paths using separate local configs:
 
 ```bash
-git commit -m "Prepare downscaling code for workstation migration"
-git branch -M main
-git remote add origin https://github.com/YOUR_ACCOUNT/downscaling_task.git
-git push -u origin main
+export FLOW_DATA=/absolute/path/to/log_flow_full_grid_20261222
+export FLOW_RUNS=/absolute/path/to/my_full_grid_runs
+python - <<'PYCONFIG'
+import hashlib, json, os
+from pathlib import Path
+data=Path(os.environ['FLOW_DATA']).resolve()
+runs=Path(os.environ['FLOW_RUNS']).resolve()
+meta=json.loads((data/'metadata.json').read_text())
+assert meta['schema']=='log_rain_flow_full_grid_v2'
+Path('local_configs').mkdir(exist_ok=True)
+for prior in ('wrf_global','uninformative'):
+    p=Path(f'configs/log_flow_{prior}.json')
+    c=json.loads(p.read_text())
+    c.update(dataset_dir=str(data),dataset_schema=meta['schema'],
+             dataset_metadata_sha256=hashlib.sha256((data/'metadata.json').read_bytes()).hexdigest(),
+             output_dir=str(runs/prior))
+    Path(f'local_configs/{prior}.json').write_text(json.dumps(c,indent=2))
+PYCONFIG
+python scripts/check_log_rain_flow.py --config local_configs/wrf_global.json --output /tmp/full_grid_preflight.json
 ```
 
-Set your Git author name/email and authenticate to GitHub before pushing.
-Create an empty private repository first. Replace `YOUR_ACCOUNT`; do not
-paste access tokens into URLs or project files.
+## 4. Train on your own Slurm cluster
 
-## Clone and configure on B
+The trainer requires an allocated CUDA Slurm job. The original launcher
+hardcodes the original account, Python and dataset paths; adapt it explicitly
+or use the manual example below. Activate your environment, replace the three
+cluster placeholders, and use paths without spaces:
 
 ```bash
-git clone https://github.com/YOUR_ACCOUNT/downscaling_task.git
-cd downscaling_task
-cp configs/afm.example.sh configs/afm.local.sh
+mkdir -p logs
+FLOW_REPO="$PWD"
+FLOW_PYTHON="$(command -v python)"
+for prior in wrf_global uninformative; do
+  sbatch --partition=YOUR_PARTITION --account=YOUR_ACCOUNT --qos=YOUR_QOS \
+    --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=8 --mem=32G --time=1-00:00:00 \
+    --chdir="$FLOW_REPO" --job-name="lff_${prior}" \
+    --output="$FLOW_REPO/logs/${prior}_%j.out" --error="$FLOW_REPO/logs/${prior}_%j.err" \
+    --wrap="OMP_NUM_THREADS=4 $FLOW_PYTHON -u $FLOW_REPO/scripts/train_log_rain_flow.py --config $FLOW_REPO/local_configs/${prior}.json"
+done
 ```
 
-Edit `ARRAYS_DIR` and `OUTPUT_DIR` to absolute B paths, and edit `TRAIN_ARGS`
-for the experiment. The local config is ignored by Git. Config files are Bash
-scripts and must be trusted. Use a new output directory for each experiment.
-The example parameters are starting values, not a recovered experiment config.
+This manual example does not prevent duplicate submissions. Record your Git
+SHA, configs, dataset hash and Job IDs. It does not push to the researcher's
+remote repo. No automatic continuation or evaluation is performed.
 
-Preview the command without importing PyTorch or starting training:
+## 5. Generate and evaluate
+
+Inside another CUDA Slurm allocation:
 
 ```bash
-bash scripts/run_afm.sh configs/afm.local.sh --dry-run
+python scripts/infer_log_rain_flow.py --checkpoint /path/to/best.pt \
+  --output-dir /path/to/NEW_inference --samples 1000 --steps 100 --chunk 32
 ```
 
-Transfer arrays and required checkpoints from C via the center's designated
-transfer endpoint. Confirm that the compute nodes can read them. The required
-prepared grouped training files are listed in `DATASET.md`.
+The checkpoint stores the dataset path. When moving it, retain that path or
+implement an explicit inference override; an external config edit alone is
+insufficient. New output-date folders must not already exist. Follow the
+[evaluation guide](EVALUATION.md); full automatic evaluator integration is pending.
 
-## Validate inside a GPU allocation
-
-```bash
-python -m unittest discover -s tests -v
-python -c 'import torch; print(torch.__version__, torch.cuda.is_available())'
-```
-
-A short training check, in a separate output directory:
-
-```bash
-bash scripts/run_afm.sh configs/afm.local.sh \
-  --output-dir /YOUR_SHARED_RESULTS/afm_smoke \
-  --epochs 1 --max-train-batches 2 --max-val-batches 1 \
-  --fair-eval-samples 2 --mc-eval-samples 1 \
-  --base-noise-std 1.0 --sigma-update-interval 0
-```
-
-The manual noise value avoids the initial full-dataset sigma estimation for
-this smoke check only. Remove these smoke overrides for real training.
-
-## Slurm submission
-
-Use the center-provided submission template and set its account, partition,
-GPU/CPU/memory/time requests, environment initialization and log directory.
-After activating the environment, its command should call:
-
-```bash
-bash /ABSOLUTE_CODE_PATH/scripts/run_afm.sh \
-  /ABSOLUTE_CODE_PATH/configs/afm.local.sh
-```
-
-No center-specific Slurm directives are assumed here. Submit with `sbatch`
-only after the center's actual template and resource requirements are known.
-Do not run full training on the login node. The training program falls back
-to CPU when CUDA is unavailable; confirm CUDA inside the allocated job.
-Do not update code during a running experiment. Keep the Git commit ID and
-a copy of the local configuration with each experiment's outputs.
-
-Checkpoints can be selected using `--resume-checkpoint`; architecture settings
-must agree with the saved model. Test resumption before relying on it for a
-long job. Keep C's original files until transfer and B training are verified.
+Earlier migration procedures: [legacy guide](legacy/MIGRATION.md).

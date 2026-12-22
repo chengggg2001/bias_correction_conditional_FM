@@ -1,102 +1,53 @@
-# Full-year spatial probabilistic evaluation
+# Current full-grid experiment evaluation protocol
 
-The default AFM inference evaluates every test date in 2022, including dry days.
-`--date-selection all` is the default. The historical
-`heavy_rain_inference_lowest_sigma` directory name remains compatible with
-existing experiment launchers, but its new default contents cover all 365 days.
-`--heavy-rain-threshold` only takes effect with `--date-selection heavy`.
-Explicit `--dates`, `--random-dates`, and `--max-dates` can still limit a run.
+Training jobs 65036/65037 do not run inference or evaluation automatically.
+The new inference script writes physical-rainfall samples and targets, means
+and standard deviations. Interfaces to the existing complete evaluator must
+still be checked and integrated. No new full-year predictive result is
+claimed in this documentation.
 
-## Marginal CRPS
+## Shared cases and units
 
-At each date and each of the 1412 valid locations, the prediction is the empirical
-distribution of that date's rainfall ensemble members. With members x_m and
-observation y, the implementation uses
+Use all 365 dates of 2022 and the same 1412 TCCIP-observed positions. This
+produces 515380 date-location cases. Score in physical mm/day after endpoint
+conversion `max(exp(x)-0.1,0)`. Do not score log values as physical rainfall.
+Average daily scores with equal date weights. Raw physical daily WRF is the
+shared baseline. All forecast members for a case must come from that date;
+never pool members across dates or locations to compute pointwise scores.
 
-    CRPS = mean_m |x_m-y| - sum_mn |x_m-x_n| / (2 M^2).
+## Metrics and estimator conventions
 
-This is the empirical-distribution estimator (including zero diagonal terms),
-not the finite-ensemble fair estimator with M(M-1) in the denominator. Sorting
-members evaluates the pair term exactly in O(M log M) per location, without
-allocating all member pairs. Rainfall is scored after conversion back to mm/day.
-For deterministic raw WRF, marginal CRPS equals |WRF-y|.
+| Metric | Current intended convention |
+|---|---|
+| MSE | Square error of the physical-space ensemble mean; average over dates/locations, units (mm/day)^2 |
+| Pointwise CRPS | Empirical ensemble estimator with pair denominator M^2; retain per-date/location scores and temporal-mean maps |
+| Energy Score | RMS-scaled spatial Euclidean norm; 50000 Monte Carlo distinct-member pairs/date for spread, recorded RNG convention |
+| Variogram Score | p=0.5; latitude-longitude Euclidean cutoff=0.25 degrees; normalized inverse-distance weights; finite-ensemble variance/M correction |
+| Marginal calibration | Per-case central intervals at 101 coverage levels, pooled case coverage; identify physical vs zero-tie-weighted versions separately |
 
-First calculate CRPS separately for each date/location. Average these daily
-scores over dates with equal weights to obtain each location's mean CRPS.
-Ensemble members from different dates are never pooled together.
+The finite-ensemble-corrected VS can be negative and differs from ordinary
+plug-in VS. Empirical CRPS is not fair CRPS. RMS-scaled ES differs numerically
+from unscaled Euclidean ES. These distinctions must be recorded in reports.
 
-Under each inference directory, evaluation produces:
+Physical coverage uses inclusive central intervals with linear sample
+quantiles. Zero ties can produce nonzero coverage at nominal zero. Historical
+fractional-weighted zero-boundary coverage is a separate convention; which
+one is primary in the final table remains to be fixed. Randomized empirical
+PIT can be supplementary, with a recorded seed. Pooled calibration alone does
+not establish conditional or location-wise calibration.
 
-    evaluation_criteria/
-      daily_criteria.csv                 # one Energy Score and spatial mean CRPS per date
-      summary.json                       # arithmetic means and exact evaluated date list
-      crps/
-        dates.npy                        # chronological date axis
-        daily_crps_valid.npy             # [365, 1412] when the full year is present
-        wrf_daily_crps_valid.npy
-        mean_crps_valid.npy              # [1412], mean over dates
-        wrf_mean_crps_valid.npy
-        mean_crps_grid.npy               # [80, 60], NaN outside valid land cells
-        wrf_mean_crps_grid.npy
-        coordinates.npz                  # mask, latitude, longitude
-        mean_crps_by_location.csv         # location index, coordinates and mean scores
-        metadata.json                    # formula, units, averaging, color scale
-        maps/daily/YYYY-MM-DD.png         # one figure per date: AFM and raw WRF
-        maps/mean_crps.png                # temporal mean: AFM and raw WRF
+## Pending work
 
-Every daily map and the mean map use the same color scale within an evaluation.
-Use `--criteria-crps-vmax` at inference, or `--crps-vmax` at evaluation, to fix
-that scale across different experiments. Coastlines use the existing Cartopy
-cache; `CARTOPY_DATA_DIR` may point to an offline Natural Earth cache.
+1. Verify evaluator compatibility with `log_rain_flow_inference_v1` outputs.
+2. Compute all five metrics consistently, preserving dates, mask and targets.
+3. Store settings, estimator versions, RNG seeds, code/data/checkpoint hashes.
+4. Produce comparison tables, spatial CRPS, calibration and case-study plots.
+5. Investigate zero-mass randomization as a separately identified method.
 
-## Energy Score and method means
+Historical scores came from different input/architecture versions and do not
+validate the new full-grid model. Only one training seed is currently used;
+FM losses across different priors are not direct predictive comparisons.
+Original daily accumulation-window/time-zone alignment also remains to verify.
 
-Energy Score is multivariate: each member is the complete 1412-location field.
-There is one score per testing date. The existing RMS-scaled Euclidean norm
-and Monte Carlo sampling of distinct member pairs remain in use, with 50,000
-pairs per date by default. The empirical marginal CRPS and the existing
-distinct-pair Energy Score use explicitly recorded estimator conventions.
-
-`summary.json` adds `mean_daily_energy_score` and
-`mean_daily_wrf_energy_score`: arithmetic means of the daily scores. Existing
-median fields remain available. `mean_daily_crps` is the arithmetic mean over
-dates of spatial mean marginal CRPS; the full location-wise temporal mean is
-stored separately as `crps/mean_crps_valid.npy`.
-
-The summary records evaluated dates, their SHA-256, expected date count (365),
-and `complete_test_year`. Partial-year results are identified explicitly.
-
-To collect one row per experiment, plus one shared raw-WRF baseline, run:
-
-    python scripts/summarize_afm_evaluations.py --runs-root runs/comparison_001
-
-This writes `runs/comparison_001/method_scores.csv`. By default only complete
-2022 evaluations are collected. `--include-partial` allows partial evaluations,
-but methods must still share the same date list and raw-WRF baseline.
-
-To evaluate stored ensembles again, without repeating training or inference:
-
-    python scripts/evaluate_afm_ensemble_criteria.py \
-      --inference-dir PATH_TO_INFERENCE --arrays-dir PATH_TO_ARRAYS
-
-The evaluator defaults to `--split test` (2022) and excludes cached dates from
-other years. Inference forwards its own split to evaluation automatically.
-
-`--reuse-afm-criteria` reuses existing AFM MSE/ES/VS values while always
-recomputing CRPS and its maps. Omit that option to recompute all scores.
-Once inference starts in a running process, changing its source does not
-replace that process's already loaded code. All-year inference and 365 daily
-figures increase the work required within the site's 24-hour job limit.
-
-## Validation
-
-    python -m unittest discover -s tests -p test_ensemble_crps.py -v
-
-Tests compare sorted CRPS with its explicit pairwise definition, check the
-deterministic limit, preserve spatial indexing, distinguish arithmetic means
-from medians, exercise cached-score reuse, reject mismatched date sets, and
-run a synthetic full-calendar evaluation. Map rendering is mocked in unit
-tests; real Cartopy rendering is separately checked with synthetic Taiwan data.
-
-CRPS formula reference: ECMWF's AIFS-CRPS research paper,
-https://www.nature.com/articles/s44387-026-00073-7.
+The [historical evaluator reference](legacy/EVALUATION.md) describes existing
+scripts and outputs, not a guaranteed ready-to-run new full-grid pipeline.

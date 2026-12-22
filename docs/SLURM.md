@@ -1,118 +1,67 @@
-# Pull code, copy data, and submit under a different Linux account
+# Current full-grid Slurm workflow
 
-The repository contains code, the 41-run grid, tests, and portable Slurm tools.
-Data, map caches, checkpoints, results, and submission-state files are ignored
-by Git. All commands below run from the new account's login-node terminal.
+Run these commands from the repository root in the activated Python environment.
+This launcher is configured for the current cluster: defq / basic_iss /
+basic_qos, one GPU, eight CPUs, 32 GB RAM and 24 hours per training job.
+Python is hardcoded to `/home/peter102723/.conda/envs/bclab/bin/python`.
+Other accounts must follow [the migration guide](MIGRATION.md).
 
-## Get the current version
+## Existing runs: monitor without resubmitting
 
-```bash
-git clone https://github.com/chengggg2001/bias_correction_conditional_FM.git
-cd bias_correction_conditional_FM
-```
-
-For an existing checkout, run `git pull --ff-only` from its root instead.
-
-## Copy only the dataset
-
-After logging in as hchuang, the following pulls data using Peter's SSH access:
+Full-grid informative job **65036** and uninformative job **65037** use a frozen
+source archive at `4cca39a`. Runtime state can change; check Slurm and logs.
 
 ```bash
-mkdir -p data/arrays_1980_2022
-rsync -ah --info=progress2 \
-  peter102723@login001:/home/peter102723/bias_correction_conditional_FM/data/arrays_1980_2022/ \
-  data/arrays_1980_2022/
+squeue -j 65036,65037
+cd /home/peter102723/test/afm_grid_setup/experiments/log_flow_full_grid_20261222
+tail -n 50 -F logs/lff_informative_65036.out logs/lff_uninformative_65037.out
 ```
 
-The trailing slashes copy the array directory's contents. Re-running rsync
-continues the copy without deleting destination files. Authenticate through
-the site's normal SSH mechanism; no credentials belong in the repository.
-If the new account can already read a shared dataset, pass `--arrays-dir`
-to the launcher/submission tool instead of copying the arrays.
+Error logs have the same basenames with `.err`. Ctrl+C exits tail, not training.
+The directory contains `submission_state.json`, `configs/`, `jobs/`, `logs/`,
+`source_<revision>/`, and `runs/{wrf_global,uninformative}/`. best.pt, history.json
+and run_status.json are written under each run directory.
 
-## Environment and offline map cache
+## Prepare a NEW pair
 
-Use an existing compatible environment or create one:
+Dataset configs already target the audited complete-grid v2 dataset. Check it:
 
 ```bash
-conda env create -n bclab -f environment.yml
-conda activate bclab
-python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128
-python -m pip install -r env/requirements-training.txt
-python scripts/prepare_map_data.py
+python scripts/train_log_rain_flow.py --config configs/log_flow_wrf_global.json --check-only
+python scripts/check_log_rain_flow.py --config configs/log_flow_wrf_global.json --output /tmp/full_grid_preflight.json
+python scripts/submit_log_rain_flow.py --experiment-dir /absolute/path/to/NEW_experiment
 ```
 
-CUDA 12.8 is the working PyTorch build for this cluster's PRO 6000 GPUs.
-Map preparation downloads coastline/border files to `.cache/cartopy` on the
-login node. Compute jobs verify this cache and never download map data.
-An existing cache can instead be copied and selected with `--maps-dir`.
+Preparation does not submit or push. The repo must be clean and committed.
+The launcher archives that revision, checks dataset metadata hashes, writes
+both configs/scripts and records artifact hashes. A changed code revision
+requires a different experiment directory; do not reuse the existing jobs'
+directory after a documentation commit.
 
-## Generate and inspect jobs
+## Submit only when a new experiment is intended
 
 ```bash
-python scripts/run_afm_grid.py --dry-run
-python scripts/submit_afm_slurm.py --profile pi --prepare-only
+python scripts/submit_log_rain_flow.py \
+  --experiment-dir /absolute/path/to/NEW_experiment --push --submit
 ```
 
-The second command generates 41 separate scripts under
-`.slurm_submissions/pi_USERNAME/jobs/`. It makes no Slurm controller calls.
-Each experiment requests one GPU, eight CPUs, and 32 GB RAM on `defq`.
+The push must succeed before submissions. Each accepted Job ID is recorded;
+a retry skips already recorded submitted jobs. This does not imply that
+training completed or succeeded. If replacing explicitly selected jobs, add
+`--cancel-jobs OLD_JOB_ID_1 OLD_JOB_ID_2`; the launcher waits until those jobs
+are absent from the active queue before submitting replacements. Do not use
+old IDs as routine defaults. Original jobs 65032/65033 were already replaced.
 
-| Profile | Account | QoS | Pending + running limit | Time per job |
-| --- | --- | --- | ---: | --- |
-| `basic` | `basic_iss` | `basic_qos` | 5 | 24 hours |
-| `pi` | `pi_iss` | `pi_qos` | 10 | 7 days |
+A non-fast-forward push requires integrating remote work first; do not force
+push. After a rebase, use a fresh experiment directory because the code SHA
+has changed. Network/DNS and Slurm access must work in the login terminal.
 
-These profiles reflect the queried site settings. The submitting Linux user
-must be authorized for the selected account/QoS. Slurm enforces running-job
-and GPU limits; the PI GPU cap is eight GPUs per user, including other work.
+## After training
 
-## Submit and keep refilling
+These jobs are **training only**. Inspect run_status.json and history.json,
+select best.pt by validation FM loss, then allocate another GPU job for
+`infer_log_rain_flow.py`. RK4=100 steps and ensemble=1000 are the defaults.
+The inference script does not automatically run the complete evaluation.
+There is no automatic timeout/resume workflow in the current trainer.
 
-```bash
-tmux new -s afm-submit
-python -u scripts/submit_afm_slurm.py --profile pi --watch
-```
-
-The watcher automatically queries the current Linux user's queue. It counts
-the user's other jobs and expanded array elements, fills only free submission
-slots, and checks again every 60 seconds. The PI profile keeps at most ten
-submitted jobs; it does not submit a 41-element array.
-Press Ctrl+B, release, then D to detach tmux. Reconnect with
-`tmux attach -t afm-submit`. `--once` fills one batch then exits.
-
-Accepted Job IDs persist in `.slurm_submissions/pi_USERNAME/submission_state.json`.
-Restarting the watcher skips them. A submission with an ambiguous response
-requires inspecting the queue/state before retrying; it is not blindly repeated.
-Ctrl+C stops future refill, while accepted Slurm jobs keep running.
-Cancelled, failed, and timed-out jobs are not automatically resubmitted.
-After an abnormal watcher kill, confirm it is stopped before removing its
-leftover `.submit_lock` directory. Keep the code checkout fixed while its jobs
-are queued or running.
-
-Generated configs use absolute paths in the new checkout, independent of
-Peter's home. `--output-root`, `--arrays-dir`, `--python`, `--maps-dir`, and
-`--submission-dir` allow explicit overrides. `--run-id 1 2` selects experiments.
-Existing output directories are protected from overwriting. Use a fresh output
-root and submission directory for a new experiment version.
-
-## Watch training and collect results
-
-```bash
-squeue -r -u "$(whoami)"
-tail -F .slurm_submissions/pi_*/logs/afm001_*.out
-```
-
-Each experiment is stored under `runs/comparison_001/GROUP/HYPERPARAMETERS/`.
-The directory contains checkpoints, `history.json`, `train.log`, configuration,
-and training plots. Completed inference/evaluation adds CRPS maps, daily scores,
-and arithmetic means described in [EVALUATION.md](EVALUATION.md).
-
-After complete evaluations exist, collect each method's scores:
-
-```bash
-python scripts/summarize_afm_evaluations.py --runs-root runs/comparison_001
-```
-
-This writes `runs/comparison_001/method_scores.csv`, with one row per experiment
-plus one raw-WRF baseline. All compared experiments must use the same dates.
+Historical 41-run instructions: [legacy Slurm guide](legacy/SLURM.md).

@@ -1,148 +1,98 @@
-# Downscaling Task
+# WRF-conditioned Flow Matching for daily rainfall
 
-WRF-to-TCCIP daily downscaling with CNN/U-Net encoders and flow-matching
-velocity models. Data cover 1980–2022. Code is versioned separately from
-large data arrays, checkpoints, and experiment outputs.
+Generate rainfall ensembles on the TCCIP grid using a time-conditioned CNN
+encoder-decoder and full-grid WRF conditions. This is the **current 43-channel,
+full-WRF-grid workflow**. The older 41-run AFM grid is historical.
+
+## Current experiments
+
+| Initial distribution | Config | Full-grid Slurm job |
+|---|---|---|
+| WRF-based informative Gaussian | `configs/log_flow_wrf_global.json` | **65036** |
+| Standard Gaussian uninformative | `configs/log_flow_uninformative.json` | **65037** |
+
+Both jobs started from the same frozen code revision
+[`4cca39a`](https://github.com/chengggg2001/bias_correction_conditional_FM/tree/4cca39a8c5d76125028398b540e11141c5bd0e88).
+These IDs identify the original full-grid experiment, not future submissions.
+See the [dated progress snapshot](docs/PI_PROGRESS_2026-12-22.md); live status
+comes from Slurm and the run logs. Full-year predictive scores are pending.
+Subsequent documentation commits do not change the running source snapshots.
+
+## Method at a glance
+
+- **Conditions:** retain all **80 x 60 WRF grid cells**, including valid sea
+  values where TCCIP has no observations. Never apply the TCCIP mask to WRF.
+- **41 WRF channels:** log daily rain plus 20 interleaved standardized-value /
+  missing01 pairs. Missing01 is determined from each original WRF variable.
+- **43 model channels:** current log-rainfall state + TCCIP missing01 + 41 WRF
+  channels. Time is a separate embedding; observed targets are not conditions.
+- **Rainfall:** WRF and TCCIP both use `log(0.1+r)`. Rainfall is not z-scored.
+  The 20 other variables use training-only full-grid observed-value statistics.
+- **Velocity:** U-Net-style encoder-decoder, widths 32/64/128/256, three average
+  pooling stages and bilinear upsampling with skip concatenation;
+  **2,049,697 trainable parameters**.
+- **Priors:** `N(0,I)` or `N(log(0.1+WRF), sigma^2 I)` on target-valid cells.
+  The informative variance is fixed training-only global log-MSE **2.85193**
+  (standard deviation **1.68877**). No daily target lookup or sigma updates.
+- **Training:** linear conditional path, masked velocity MSE, eight time draws,
+  AdamW, learning rate 0.001 with cosine decay, batch 32, maximum 3000 epochs,
+  early-stop patience 100, seed 42, validation-FM-loss checkpoint selection.
+- **Generation:** RK4, 100 steps, default 1000 members per date. Integrate in
+  log space, then output `max(exp(x)-0.1,0)` in physical rainfall units.
+- **Evaluation:** ensemble-mean MSE, Energy Score, Variogram Score, pointwise
+  CRPS and marginal calibration. Integration of all evaluators with the new
+  inference output remains pending; training jobs do not run it automatically.
+
+Train: 1980-2020; validation: 2021; test: 2022. TCCIP has 1412 observed cells;
+WRF retains all 4800 grid cells. Daily rain arrays are used for both products,
+but the original accumulation-window/time-zone convention is not yet verified.
 
 ## Start here
 
-- [Slurm and account migration](docs/SLURM.md): clone/pull, rsync data, prepare maps, and submit the 41 experiments under basic or PI QoS.
-- [Evaluation criteria](docs/EVALUATION.md): per-location CRPS maps and full-year mean Energy Score.
-- `configs/afm.comparison_grid.json`: the current 41-run hyperparameter grid.
-- [Migration and GitHub guide](docs/MIGRATION.md): C → GitHub → B workflow.
-- [Dataset inventory](DATASET.md): actual arrays and training requirements.
-- `model/`: encoder and velocity model definitions.
-- `scripts/`: preprocessing, training, inference, evaluation, and plotting.
-- `tests/`: numerical checks for AFM training and sampling controls.
-- `configs/afm.example.sh`: editable training configuration example.
-- `environment.yml`, `env/requirements-training.txt`: core environment.
+1. [Full method and data contract](docs/LOG_RAIN_FLOW.md)
+2. [Dataset inventory, transformations and audit](DATASET.md)
+3. [The two experiments](docs/EXPERIMENTS.md)
+4. [Slurm submission, logs and cancellation](docs/SLURM.md)
+5. [Reproduce on another account or machine](docs/MIGRATION.md)
+6. [Evaluation definitions and remaining work](docs/EVALUATION.md)
+7. [English PI report with a TikZ architecture diagram](docs/pi_report/main.tex)
 
-Primary AFM entry points: `scripts/train_cnn_afm_mlp.py` and
-`scripts/infer_cnn_afm_mlp.py`. Legacy/baseline training entry points remain
-available to preserve existing experiment and checkpoint compatibility.
-Run Python commands from the repository root in the activated environment.
-The current PRO 6000 deployment uses Python 3.12 and PyTorch 2.7.1 with CUDA 12.8.
+## Quick check without research data
 
-## Current 41-run experiment grid
-
-| Initial mean | Velocity | Penalty lambda | Encoder dropout | Velocity dropout | Runs |
-| --- | --- | --- | --- | --- | ---: |
-| WRF | unconditional | 0 | n/a | 0, 0.1, 0.2 | 3 |
-| WRF | WRF-conditioned | 0 | n/a | 0, 0.1, 0.2 | 3 |
-| WRF encoder | unconditional | 0, 0.2, 0.5, 1 | 0, 0.1 | 0, 0.1 | 16 |
-| WRF encoder | WRF-conditioned | 0, 0.2, 0.5, 1 | 0, 0.1 | 0, 0.1 | 16 |
-| Zero | WRF-conditioned | 0 | n/a | 0, 0.1, 0.2 | 3 |
-
-All combinations use beta=0.9, maximum 3000 epochs, batch size 32, eight
-training time samples, and both learning rates 0.001 with cosine decay to
-0.00001. Train/validation MC evaluation is recomputed every epoch, with eight
-draws per field. Sigma updates remain every 10,000 optimizer steps.
-Post-training inference uses RK4 with 100 steps and 1000 members for all
-365 test dates in 2022, including dry days. Paths resolve inside the current
-checkout, so a different Linux account does not need Peter's home directory.
+Use Python 3.12 and an appropriate PyTorch build. The recorded core versions
+are PyTorch 2.7.1, NumPy 1.26.4 and Matplotlib 3.10.6.
 
 ```bash
-python scripts/run_afm_grid.py --dry-run
-python scripts/submit_afm_slurm.py --profile pi --prepare-only
+python -m unittest discover -s tests -p 'test_*log*flow*.py' -v
 ```
 
-The second command generates 41 individual sbatch files without submitting.
-Use `--profile basic` for the assistant's basic account; actual submission
-requires an account authorized for the selected Slurm profile.
+These tests run on CPU without WRF/TCCIP arrays. Code and configurations are
+in Git; arrays, checkpoints and results must be obtained separately. Access
+to a private repository also requires GitHub permission.
 
-## Five model comparisons
+## Real-data preflight on the current cluster
 
-Use independent `--initial {wrf,wrf_encoder,noise}` and
-`--velocity-condition {none,wrf}` options. `noise + none` is rejected.
-See [experiment definitions and commands](docs/EXPERIMENTS.md).
-`--wrf-input` selects the WRF representation (`--encoder-model` remains an alias).
-Only `initial=wrf_encoder` builds a learned encoder.
+```bash
+python scripts/train_log_rain_flow.py --config configs/log_flow_wrf_global.json --check-only
+python scripts/check_log_rain_flow.py --config configs/log_flow_wrf_global.json --output /tmp/full_grid_preflight.json
+```
 
-## AFM training and sampling controls
+The configs point to `log_flow_full_grid_20261222` (schema
+`log_rain_flow_full_grid_v2`), with condition shape `[15706,41,80,60]`.
+See the migration guide before running these commands on another machine.
 
-Run commands from the project root with the training environment activated.
+## Code entry points
 
-- Training: `scripts/train_cnn_afm_mlp.py --train-time-samples 8` independently
-  samples eight Uniform(0,1) times per (WRF, rainfall) pair. Each pair shares
-  one encoder output and Gaussian-noise start. Velocity losses are averaged
-  over pairs and times; the encoder penalty is counted once. Default: 8.
-  The velocity-network batch and activation memory scale with this count.
-- Inference: `scripts/infer_cnn_afm_mlp.py --checkpoint PATH --sampler rk4 --steps 10`.
-  Supported methods: `euler` (default) and `rk4`, case insensitive.
-  Default steps: 32. The old `--euler-steps` option remains an alias.
-  RK4 uses four velocity evaluations per step; Euler uses one.
-  Metadata records sampler, steps, and NFE per generated member.
-- Training with `--inference-next` and `scripts/run_afm_sweep.py` accept
-  `--sampler` and `--steps`; sweep also forwards `--train-time-samples`.
-- Training loaders enable CUDA pinned memory and persistent workers by default.
-  Control with `--[no-]pin-memory`, `--[no-]persistent-workers`,
-  `--num-workers`, and `--prefetch-factor` (default 2).
-  Persistence/prefetch apply only with positive worker counts.
-- Evaluation uses independent uniform time draws, with its existing
-  `--mc-eval-samples` option, separate from training time samples.
+| Purpose | File |
+|---|---|
+| Full-grid preparation | `scripts/prepare_full_grid_log_flow_data.py` |
+| Tables, sample tensors and plots | `scripts/audit_full_grid_log_flow_data.py` |
+| Loader and two Gaussian priors | `model/log_flow_data.py` |
+| Velocity encoder-decoder | `model/LogRainFlow.py` |
+| Training | `scripts/train_log_rain_flow.py` |
+| Generation | `scripts/infer_log_rain_flow.py` |
+| Frozen source / Slurm launcher | `scripts/submit_log_rain_flow.py` |
 
-## Pipeline inspection (2026-10-28)
-
-Removed per-batch/per-draw scalar reads in training, Monte Carlo evaluation,
- and sigma-RMSE estimation. Metrics accumulate on the GPU and are read after
- the loop, reducing host/device synchronization. Existing prepared float16
- inputs already avoid per-sample CPU normalization.
-
-A short probe on the A6000, batch size 64, prepared grouped inputs, warmup
- 3 batches followed by 20 measured batches, measured combined data loading
- and transfer (no model computation), with CPU intra-op threads set to 4:
-
-| Workers | Pinned | Milliseconds/batch |
-| --- | --- | --- |
-| 0 | no | 16.90 |
-| 2 | no | 8.76 |
-| 2 | yes | 8.59 |
-| 4 | yes | 6.61 |
-| 8 | yes | 6.28 |
-
-These are short, cache-dependent measurements, not end-to-end training speedups.
-Four workers are a reasonable starting point. Low GPU utilization alone does
-not establish a CPU bottleneck: small kernels, mask indexing, synchronization,
-checkpoint writes, and periodic evaluation also interrupt GPU work. A full
-training profiler is still needed to attribute their relative cost.
-
-Validation: multi-time loss and encoder-gradient equivalence to averaged
-single-time losses; Euler/RK4 integration against dx/dt=x; invalid-step guard;
-a CUDA grouped-CNN training smoke run with K=3 and two training batches.
-The CUDA smoke run also passed after switching to independent uniform
-training and evaluation times. Unit tests can be run with:
-`conda run -n lab python -m unittest discover -s tests -v`.
-
-## Detailed timing
-
-Add `--profile-timing` to the training command for a short diagnostic run.
-This prints `[timing]` rows and appends `timings.jsonl` in the output directory:
-seconds, call count, and mean milliseconds per call for data wait, transfer,
-encoder, flow construction, velocity (including grid conversion), loss,
-backward, optimizer, each MC split, history and checkpoint writes.
-Initial sigma estimation and scheduled sigma passes are timed when they occur.
-Data-wait time is consumer waiting, not total background worker CPU time.
-The final summary plots are outside the epoch timings.
-
-This mode synchronizes CUDA at stage boundaries and removes normal CPU/GPU
-and transfer overlap. Use it to locate costs, not to claim normal epoch speed.
-Concurrent GPU jobs also contaminate timings. Existing running processes do
-not pick up source changes; this option applies to newly launched runs.
-
-## CNN flow on spatial grids
-
-The CNN path retains `[B, 1, H, W]` encoder outputs, Gaussian-noise starts,
-and intermediate states on the grid. Training uses
-`x0 = where(M, encoder(WRF) + sigma * noise, 0)` and
-`xt = where(M, t * x1 + (1-t) * x0, 0)`.
-Each pair shares its grid noise across its K independently uniform times.
-Velocity MSE and encoder penalty average over valid cells only, discarding
-invalid values before subtraction. They do not average over padded cells.
-
-Targets are still stored as vectors on disk and unpacked once per batch.
-CNN Euler/RK4 integration also stays on-grid and exports valid-cell vectors
-only at the output boundary. MLP retains its original vector path.
-Existing model weights remain compatible. Full-grid noise draws change the
-random-number sequence, so an identical seed does not reproduce the previous
-vector implementation's samples bit for bit. No end-to-end speedup has yet
-been established for this change.
+Do not use `prepare_log_rain_flow_data.py` for new full-grid data: that older
+builder stores only TCCIP-valid positions. Historical code remains for old
+checkpoints and artifacts, and is documented under [docs/legacy](docs/legacy/INDEX.md).

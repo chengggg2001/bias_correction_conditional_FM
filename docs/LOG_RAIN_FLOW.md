@@ -1,109 +1,73 @@
-# 43-channel conditional log-rainfall flow (2026-12-22)
+# Current method: full-grid WRF-conditioned log-rainfall flow
 
-This version implements the agreed input and velocity architecture. Legacy
-VelocityCNN and the historical experiments retain their original behavior.
+The current implementation uses all WRF grid cells. Read [the dataset contract](../DATASET.md)
+and [the two experiment definitions](EXPERIMENTS.md) alongside this page.
 
-## Data and model contract
+## Inputs and transforms
 
-All model states, training targets, Gaussian priors and ODE integration are in
-`log(0.1 + rainfall_mm_day)`. Zero rain maps to `log(0.1)`; this version applies
-no randomization to zeros. A future zero-randomization experiment is a separate
-data/method variant motivated by rainfall's point mass at zero.
+Model tensors use `[B,C,H,W]=[B,C,80,60]`. WRF conditions have 41 channels:
+log daily rain, followed by twenty `(standardized value, missing01)` pairs.
+Training statistics are fitted on all observed training WRF grid cells.
+Raw missingness is per-variable (nonfinite or <=-900), not the TCCIP mask.
+The complete `[15706,41,80,60]` conditions are retained on disk, including
+valid sea context. Rain and target log arrays already contain `log(0.1+r)`;
+the full-grid loader performs no additional log transform.
 
-The WRF condition has 41 channels: daily RAINNC, then twenty interleaved
-`(train-standardized value, missing01)` pairs. The builder reads missingness
-from the original unfilled WRF array: nonfinite values or the existing <=-900
-sentinel are missing. Missing value channels are filled with zero. Observed
-values standardized to zero keep missing01=0. Each variable, including a
-partially missing pressure-level field, has its own missing channel.
+The velocity input is `[x_t, TCCIP_missing01, WRF_41]`, totaling 43 channels.
+TCCIP missing01 is a fixed target-availability indicator. It does not erase
+WRF. The state is zero-padded where targets are unavailable; loss and scores
+are computed at 1412 target-observed locations. Time is supplied separately.
 
-On disk, conditions have shape `[days,41,1412]`; the loader reconstructs
-`[B,41,80,60]` on the fixed TCCIP domain. It converts only WRF rain to log
-space, exactly once. The other twenty values are already train-standardized.
-Outside the domain, predictor values are zero and missing indicators are one.
-This retains the previous land-domain conditioning scope; it does not add
-off-domain WRF context. Original targets remain in physical units on disk.
+## Architecture
 
-The actual 43-channel model tensor is assembled at each flow time:
+`LogRainVelocityUNet` has 2,049,697 trainable parameters. Its encoder uses
+widths 32/64/128/256 and average-pools 80x60 -> 40x30 -> 20x15 -> 10x7.
+Decoder blocks bilinearly resize to exact skip dimensions, concatenate skips,
+and restore 80x60. Each block has two 3x3 convolutions with GroupNorm/GELU,
+followed by dropout 0.1. Separate MLP embeddings of time are added at all four
+encoder levels. A 1x1 convolution outputs one velocity channel.
 
-1. Current log-rainfall state x_t (not the observed truth as conditioning).
-2. TCCIP missing01: the complement of the fixed valid-grid mask.
-3. The 41 WRF channels.
+## Priors, path and fitting
 
-Time is an additional scalar embedding, injected at every encoder level.
-The velocity network uses two 3x3 convolutions per block, GroupNorm/GELU,
-dropout 0.1 and skip connections. Default widths are 32,64,128,256. Average
-pooling gives 80x60 -> 40x30 -> 20x15 -> 10x7. Bilinear resizing to the exact
-skip sizes restores 80x60, followed by a one-channel velocity head.
+- `uninformative`: independent N(0,1) on target-valid cells.
+- `wrf_global`: independent N(log(0.1+WRF), sigma^2), with frozen training-only
+  global log residual MSE sigma^2=2.8519295291, sigma=1.6887656821.
 
-## Two base distributions
+Both velocity networks condition on WRF. The informative MSE is an uncentered
+residual second moment (including bias), using all training dates and observed
+TCCIP cells. No validation/test targets, daily target lookup, adaptive variance,
+spatial variance table or EMA update is used.
 
-- `uninformative`: independent N(0,1) at each valid position.
-- `wrf_global`: independent N(log(0.1+WRF), sigma^2), where sigma^2 is the
-  global mean squared log-rainfall residual over **all training dates and
-  valid locations only**. sigma=sqrt(MSE), not MSE. There is no daily target
-  lookup, spatial variance table, conditional variance model or sigma update.
+For each case, one Gaussian start and observed endpoint are shared by eight
+Uniform(0,1) times. Train on x_t=(1-t)x_0+t*x_1 with target x_1-x_0, using
+mean squared velocity error on target-valid cells. Terminal noise is zero.
+Both experiments use seed 42, AdamW (lr=0.001, weight decay=1e-5), cosine decay
+to 0.01 of the initial LR, batch 32, up to 3000 epochs and patience 100.
+Validation uses eight freshly sampled MC replicates per epoch; lowest
+validation FM loss selects best.pt. Do not rank the two priors by absolute
+FM loss alone: their regression targets differ.
 
-Both use x_t=(1-t)x_0+t*x_1 and regress x_1-x_0 on valid cells, with uniform
-time and zero terminal noise. Standard settings retain eight time samples
-per pair. Validation selects best.pt using freshly sampled validation FM
-loss. It never estimates or updates the prior variance from validation/test
-targets. Global MSE is recomputed during data preparation and frozen in
-metadata and checkpoint prior payloads.
+## Generation and research motivation
 
-Generation uses RK4 with 100 steps by default. Intermediate log states are
-not clipped. Only the final state is converted with max(exp(x)-0.1,0) for
-physical-rainfall output and evaluation.
+RK4 uses 100 steps (400 velocity evaluations) and defaults to 1000 members
+per date. Integration remains in log space; only the endpoint becomes
+max(exp(x)-0.1,0) physical rain. Intermediate log states are not clipped.
 
-## Experimental observation and research motivation
+The current baseline does not randomize zeros. A future experiment will
+investigate rainfall's point mass at zero and alternative randomization.
+Earlier global-scale experiments reportedly showed underdispersion; a dry-case
+dominated common scale is a hypothesis, not a causal conclusion or a new
+full-grid model result.
 
-The investigator reports underdispersion in marginal-calibration diagnostics
-for existing global-RMSE experiments. A possible explanation is that the
-many dry cases dominate the global fit and make the shared scale too small
-for rainy cases. This is an observation/hypothesis to investigate, not a new
-result of this untrained encoder-decoder or proof of a causal mechanism.
-Retain the global-scale baseline to test alternative noise/zero-point-mass
-treatments fairly. Marginal pooled calibration alone does not identify the
-cause of miscalibration.
+## Status and limitations
 
-## Reproduction
+Full-grid jobs 65036/65037 use frozen revision `4cca39a`; old land-only jobs
+65032/65033 were replaced. See the [dated snapshot](PI_PROGRESS_2026-12-22.md).
+Training is underway at that check; full-year predictive results are pending.
+The 24-hour jobs do not automatically resume or automatically run inference
+or evaluation. The [evaluation guide](EVALUATION.md) records remaining work.
+Original accumulation-window/time-zone alignment still needs verification.
 
-Prepare a **new** directory from the validated daily accumulation dataset:
-
-```bash
-python scripts/prepare_log_rain_flow_data.py \
-  --base-dir /home/peter102723/test/afm_grid_setup/datasets/daily_accumulation_20261204 \
-  --raw-wrf data/arrays_1980_2022/wrf_21ch_xesmf_bilinear_float16.npy \
-  --output-dir /home/peter102723/test/afm_grid_setup/datasets/log_flow_41ch_20261222
-
-python -m unittest discover -s tests -p test_log_rain_flow.py -v
-python scripts/train_log_rain_flow.py --config configs/log_flow_wrf_global.json --check-only
-python scripts/check_log_rain_flow.py --config configs/log_flow_wrf_global.json \
-  --output /tmp/log_flow_preflight.json
-```
-
-Training uses `scripts/train_log_rain_flow.py --config CONFIG` inside an
-allocated CUDA Slurm job. Inference uses
-`scripts/infer_log_rain_flow.py --checkpoint BEST_PT --output-dir NEW_DIR`.
-New schemas reject legacy data/checkpoints. Training defaults follow the
-previous setup (AdamW, lr 0.001, cosine, batch 32, up to 3000 epochs, seed 42);
-GPU memory and throughput still need measurement for this larger network.
-No Slurm submission is performed by data preparation or CPU preflight.
-
-To freeze the current clean Git revision and prepare both one-GPU jobs:
-
-```bash
-python scripts/submit_log_rain_flow.py
-```
-
-To push that revision and submit both prepared jobs from a login shell with
-GitHub and Slurm access, use `python scripts/submit_log_rain_flow.py --push --submit`.
-It records each accepted Job ID, skips previously submitted jobs on retry,
-and uses an archived source snapshot so later repo edits cannot change queued
-jobs. Resources: defq/basic_iss/basic_qos, one GPU, eight CPUs, 32 GB RAM and
-24 hours per job. These are training-only jobs; inference/evaluation follow
-separately. A different code revision requires a new experiment directory.
-
-Saved outputs are samples and physical targets. Full-year MSE, ES, VS,
-pointwise CRPS and marginal calibration still require the evaluation stage;
-the new inference script does not automatically run legacy evaluation tools.
+Use the [Slurm guide](SLURM.md) on the current cluster, or the
+[migration guide](MIGRATION.md) on another account. Legacy v1 loaders remain
+for old artifacts; they must not be confused with full-grid v2 data.

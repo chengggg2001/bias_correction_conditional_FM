@@ -65,7 +65,9 @@ Full-grid jobs 65036/65037 use frozen revision `4cca39a`; old land-only jobs
 65032/65033 were replaced. See the [dated snapshot](PI_PROGRESS_2026-12-22.md).
 Training is underway at that check; full-year predictive results are pending.
 The 24-hour jobs do not automatically resume or automatically run inference
-or evaluation. The [evaluation guide](EVALUATION.md) records remaining work.
+or evaluation. The [pipeline entry](PIPELINE.md) can now connect generation and all five
+metrics automatically; the original jobs require those follow-up stages.
+The [evaluation guide](EVALUATION.md) specifies the implemented estimators.
 Original accumulation-window/time-zone alignment still needs verification.
 
 Use the [Slurm guide](SLURM.md) on the current cluster, or the

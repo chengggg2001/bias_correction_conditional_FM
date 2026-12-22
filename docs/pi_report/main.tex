@@ -372,15 +372,19 @@ case's ensemble interval $[q_{(1-\alpha)/2},q_{(1+\alpha)/2}]$ and compute
 \]
 This defines physical interval coverage. Historical tools also implement
 fractional weighting for zero-boundary ties; weighted and physical coverage
-must be labeled separately. The primary calibration version for the final
-table remains to be fixed. Randomized PIT may be included as a supplement.
+must be labeled separately. The new pipeline uses physical central-interval
+coverage and its absolute deviation area in the primary table; the historical
+weighted variant is not silently substituted. Randomized PIT may be included
+as a supplement.
 Pooled calibration alone does not establish calibration at every location
 or rainfall intensity.
 
-The new inference script saves samples, observations, means, and standard
-deviations but does not automatically invoke the full evaluation pipeline.
-The definitions above reflect existing evaluation tools. Their interfaces
-and settings must be aligned with the new outputs before final reporting.
+The end-to-end entry connects training, generation and evaluation. It saves
+physical-rainfall ensembles, checks date and target consistency, and produces
+comparison tables, rainfall maps, CRPS maps and calibration figures. A CPU
+integration test using synthetic data has passed; trained full-year evaluation
+results are still pending. The standalone inference script remains available
+without automatically evaluating its output.
 
 \section{Progress and Historical Results}
 \begin{center}
@@ -416,39 +420,49 @@ not be presented as current-model performance. Historical half-normal zero
 randomization experiments also constitute a separate data protocol.
 
 \section{GitHub and Reproduction Guide}
-\subsection{Repository and fixed revision}
-Repository:
-\url{https://github.com/chengggg2001/bias_correction_conditional_FM}
+\subsection{Obtaining and updating the code}
+The code is available at
+\url{https://github.com/chengggg2001/bias_correction_conditional_FM}.
+Use the \texttt{main} branch for the latest published code and instructions.
+If the repository is private, access must first be granted to the user's
+GitHub account.
 
-Both running experiments use commit
-\begin{center}\small\texttt{\codeversion}\end{center}
-\noindent
-Fixed-version link:
-\url{https://github.com/chengggg2001/bias_correction_conditional_FM/tree/4cca39a8c5d76125028398b540e11141c5bd0e88}.
-Repository access may require permission. Data arrays and checkpoints are
-not distributed through GitHub and must be obtained separately.
+For the first download:
 \begin{lstlisting}
 git clone https://github.com/chengggg2001/bias_correction_conditional_FM.git
 cd bias_correction_conditional_FM
-git checkout 4cca39a8c5d76125028398b540e11141c5bd0e88
 \end{lstlisting}
+
+To update an existing checkout with no local changes:
+\begin{lstlisting}
+cd /path/to/bias_correction_conditional_FM
+git pull --ff-only origin main
+\end{lstlisting}
+
+Data arrays and checkpoints are not included in GitHub. The researcher
+will provide the prepared full-grid dataset separately. After obtaining
+the code and data, install the environment, set the local dataset and
+output paths, and follow the preflight and training steps below.
 
 \subsection{CPU tests without research data}
 In a Python 3.12 environment, install the core versions used here:
 \begin{lstlisting}
 python -m pip install torch==2.7.1 numpy==1.26.4 matplotlib==3.10.6
 OMP_NUM_THREADS=2 python -m unittest discover \
-  -s tests -p test_log_rain_flow.py -v
+  -s tests -p 'test_*log*flow*.py' -v
 \end{lstlisting}
-These tests require neither Slurm nor TCCIP/WRF arrays. They check
-missingness channels, prior scaling, masked loss, network behavior, and
-integration. GPU training requires an appropriate PyTorch build for the
+These eight tests require neither Slurm nor TCCIP/WRF arrays. They check
+full-grid conditioning, per-variable missingness, training-only normalization,
+prior scaling, masked loss, network behavior, and integration. GPU training requires an appropriate PyTorch build for the
 local CUDA and driver environment.
 
 \subsection{Data preparation and real-data preflight}
 Request the complete prepared \path{log_flow_full_grid_20261222/} directory,
 including metadata, conditions, TCCIP observations, splits, normalization,
-and coordinates. The code verifies file SHA-256 and metadata hashes.
+and coordinates. Its schema is \texttt{log\_rain\_flow\_full\_grid\_v2},
+with WRF conditions of shape $[15706,41,80,60]$. WRF rain and TCCIP model
+targets are already log-transformed; the loader must not transform them again.
+The code verifies file SHA-256 and metadata hashes.
 Rebuilding requires the original complete-grid WRF predictors, the physical
 daily WRF array, dates, TCCIP observations, mask, and coordinates in the
 source array directory. This repository does not contain a complete
@@ -490,7 +504,24 @@ python scripts/check_log_rain_flow.py \
 Preflight uses a small amount of real data with an untrained model; it does
 not measure trained predictive performance.
 
-\subsection{Slurm training example}
+\subsection{End-to-end execution}
+The pipeline entry can submit training, generation and evaluation with one
+command. After preparing local configurations as above, use:
+\begin{lstlisting}
+python scripts/run_log_rain_flow_pipeline.py \
+  --configs local_configs/wrf_global.json local_configs/uninformative.json \
+  --output-dir /absolute/path/to/NEW_pipeline \
+  --slurm --partition YOUR_PARTITION --account YOUR_ACCOUNT --qos YOUR_QOS
+\end{lstlisting}
+Slurm dependencies require successful training before each generation stage,
+and successful completion of both generations before shared evaluation.
+The final \path{evaluation/report.html} links to CSV and LaTeX comparison tables,
+daily rainfall maps, CRPS maps and calibration diagnostics. Intermediate
+checkpoints and ensembles are retained with provenance. Existing training
+jobs can instead be followed using \texttt{--skip-training} and
+\texttt{--after-training}, without restarting training.
+
+\subsection{Manual Slurm training alternative}
 The current trainer requires an allocated CUDA Slurm job. After activating
 the Python environment, adapt the partition, account, and QoS below.
 The example assumes paths without spaces.
@@ -502,7 +533,7 @@ for prior in wrf_global uninformative; do
   sbatch --partition=YOUR_PARTITION --account=YOUR_ACCOUNT \
     --qos=YOUR_QOS --nodes=1 --ntasks=1 --gres=gpu:1 \
     --cpus-per-task=8 --mem=32G --time=1-00:00:00 \
-    --chdir="$FLOW_REPO" --job-name="lf_${prior}" \
+    --chdir="$FLOW_REPO" --job-name="lff_${prior}" \
     --output="$FLOW_REPO/logs/${prior}_%j.out" \
     --error="$FLOW_REPO/logs/${prior}_%j.err" \
     --wrap="OMP_NUM_THREADS=4 $FLOW_PYTHON -u $FLOW_REPO/scripts/train_log_rain_flow.py --config $FLOW_REPO/local_configs/${prior}.json"
@@ -528,12 +559,14 @@ Moving a checkpoint to another system requires retaining that path or adding
 an explicit inference path override; editing an external JSON alone does
 not change the checkpoint's stored path. Existing output-date directories
 are not overwritten. Full-year inference requires Slurm GPU allocation.
-Evaluation integration described in Section~\ref{sec:evaluation} remains
-necessary after generation.
+For automatic evaluation, use the end-to-end entry. For manual stage
+execution, run \path{scripts/evaluate_log_rain_flow.py} on both completed
+inference directories using the protocol in Section~\ref{sec:evaluation}.
 
 \appendix
 \section{Monitoring the Current Jobs}
-Current experiment directory:
+The following commands monitor the existing full-grid jobs; they do not
+submit additional experiments. Current experiment directory:
 \begin{lstlisting}
 /home/peter102723/test/afm_grid_setup/experiments/log_flow_full_grid_20261222
 \end{lstlisting}

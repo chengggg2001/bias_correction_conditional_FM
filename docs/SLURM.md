@@ -56,12 +56,21 @@ A non-fast-forward push requires integrating remote work first; do not force
 push. After a rebase, use a fresh experiment directory because the code SHA
 has changed. Network/DNS and Slurm access must work in the login terminal.
 
-## After training
+## Automatic generation and evaluation
+
+Use [the end-to-end pipeline](PIPELINE.md) to submit generation after each
+existing training job succeeds, then shared evaluation after both generations.
+For current jobs, use --skip-training --after-training 65036 65037 --slurm.
+For new training experiments, the same entry creates all five Slurm stages.
+Preparation-only mode is available. No original job is changed by adding
+these dependency jobs.
+
+## Manual execution after training
 
 These jobs are **training only**. Inspect run_status.json and history.json,
 select best.pt by validation FM loss, then allocate another GPU job for
 `infer_log_rain_flow.py`. RK4=100 steps and ensemble=1000 are the defaults.
-The inference script does not automatically run the complete evaluation.
+The standalone inference script does not run evaluation; the new pipeline does.
 There is no automatic timeout/resume workflow in the current trainer.
 
 Historical 41-run instructions: [legacy Slurm guide](legacy/SLURM.md).

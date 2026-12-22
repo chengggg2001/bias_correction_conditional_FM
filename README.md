@@ -40,8 +40,8 @@ Subsequent documentation commits do not change the running source snapshots.
 - **Generation:** RK4, 100 steps, default 1000 members per date. Integrate in
   log space, then output `max(exp(x)-0.1,0)` in physical rainfall units.
 - **Evaluation:** ensemble-mean MSE, Energy Score, Variogram Score, pointwise
-  CRPS and marginal calibration. Integration of all evaluators with the new
-  inference output remains pending; training jobs do not run it automatically.
+  CRPS and marginal calibration. The end-to-end entry produces all five criteria and maps automatically;
+  the original training-only jobs need the follow-up pipeline below.
 
 Train: 1980-2020; validation: 2021; test: 2022. TCCIP has 1412 observed cells;
 WRF retains all 4800 grid cells. Daily rain arrays are used for both products,
@@ -56,6 +56,23 @@ but the original accumulation-window/time-zone convention is not yet verified.
 5. [Reproduce on another account or machine](docs/MIGRATION.md)
 6. [Evaluation definitions and remaining work](docs/EVALUATION.md)
 7. [English PI report with a TikZ architecture diagram](docs/pi_report/main.tex)
+
+## End-to-end: one command, tables and images
+
+For the existing training jobs, add generation and evaluation without retraining:
+
+```bash
+python scripts/run_log_rain_flow_pipeline.py \
+  --output-dir /home/peter102723/test/afm_grid_setup/experiments/log_flow_full_grid_20261222_e2e \
+  --skip-training --after-training 65036 65037 --slurm
+```
+
+For a completely new pair, omit --skip-training/--after-training and choose a
+fresh --output-dir. Slurm afterok dependencies automatically connect training,
+generation and evaluation; the original two training jobs are not modified.
+The final `evaluation/report.html` links to comparison CSV/LaTeX, five metrics,
+calibration/CRPS plots and daily rainfall maps. See [the pipeline guide](docs/PIPELINE.md)
+for output inventory, resources, preparation-only mode and recovery limits.
 
 ## Quick check without research data
 
@@ -89,8 +106,10 @@ See the migration guide before running these commands on another machine.
 | Tables, sample tensors and plots | `scripts/audit_full_grid_log_flow_data.py` |
 | Loader and two Gaussian priors | `model/log_flow_data.py` |
 | Velocity encoder-decoder | `model/LogRainFlow.py` |
+| End-to-end entry | `scripts/run_log_rain_flow_pipeline.py` |
 | Training | `scripts/train_log_rain_flow.py` |
 | Generation | `scripts/infer_log_rain_flow.py` |
+| Tables and images | `scripts/evaluate_log_rain_flow.py` |
 | Frozen source / Slurm launcher | `scripts/submit_log_rain_flow.py` |
 
 Do not use `prepare_log_rain_flow_data.py` for new full-grid data: that older

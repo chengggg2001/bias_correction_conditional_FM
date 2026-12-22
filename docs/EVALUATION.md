@@ -1,10 +1,12 @@
 # Current full-grid experiment evaluation protocol
 
 Training jobs 65036/65037 do not run inference or evaluation automatically.
-The new inference script writes physical-rainfall samples and targets, means
-and standard deviations. Interfaces to the existing complete evaluator must
-still be checked and integrated. No new full-year predictive result is
-claimed in this documentation.
+The end-to-end entry now connects training, generation and evaluation; see
+[PIPELINE.md](PIPELINE.md). `evaluate_log_rain_flow.py` validates matching data,
+dates, units, checkpoint provenance and per-day file hashes, then writes
+comparison CSV/LaTeX, rainfall maps, CRPS maps and calibration plots. It has
+passed a synthetic end-to-end CPU integration test; trained full-year results
+are still pending. The original training-only jobs need follow-up stages.
 
 ## Shared cases and units
 
@@ -29,20 +31,27 @@ The finite-ensemble-corrected VS can be negative and differs from ordinary
 plug-in VS. Empirical CRPS is not fair CRPS. RMS-scaled ES differs numerically
 from unscaled Euclidean ES. These distinctions must be recorded in reports.
 
+The pipeline reports physical calibration area as the primary calibration
+metric; it does not substitute historical zero-tie-weighted coverage.
 Physical coverage uses inclusive central intervals with linear sample
 quantiles. Zero ties can produce nonzero coverage at nominal zero. Historical
-fractional-weighted zero-boundary coverage is a separate convention; which
-one is primary in the final table remains to be fixed. Randomized empirical
+fractional-weighted zero-boundary coverage is a separate convention; the historical weighted variant is supplementary and not in this table. Randomized empirical
 PIT can be supplementary, with a recorded seed. Pooled calibration alone does
 not establish conditional or location-wise calibration.
 
-## Pending work
+## Outputs and remaining work
 
-1. Verify evaluator compatibility with `log_rain_flow_inference_v1` outputs.
-2. Compute all five metrics consistently, preserving dates, mask and targets.
-3. Store settings, estimator versions, RNG seeds, code/data/checkpoint hashes.
-4. Produce comparison tables, spatial CRPS, calibration and case-study plots.
-5. Investigate zero-mass randomization as a separately identified method.
+The pipeline writes `comparison.csv`, `comparison.md`, `comparison.tex`,
+`daily_metrics.csv`, `calibration.csv`, `mean_crps.png`, `calibration.png`,
+`daily_metrics.png`, per-model/date rainfall maps and `report.html`.
+Calibration area is the exact integral of the absolute piecewise-linear
+coverage deviation. Full-year runs require all 365 dates; explicit partial
+smoke tests are labeled as such. Source/data/checkpoint/sampling provenance
+is saved. See [the pipeline guide](PIPELINE.md) for commands.
+
+Trained full-year generation and evaluation still need to run. Multi-seed
+robustness, future zero-mass treatments and original daily-window/time-zone
+verification remain separate research tasks.
 
 Historical scores came from different input/architecture versions and do not
 validate the new full-grid model. Only one training seed is currently used;
@@ -50,4 +59,4 @@ FM losses across different priors are not direct predictive comparisons.
 Original daily accumulation-window/time-zone alignment also remains to verify.
 
 The [historical evaluator reference](legacy/EVALUATION.md) describes existing
-scripts and outputs, not a guaranteed ready-to-run new full-grid pipeline.
+scripts and outputs, the current pipeline entry is documented separately in PIPELINE.md.

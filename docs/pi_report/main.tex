@@ -1,0 +1,450 @@
+% Compile twice with XeLaTeX. Self-contained: no external figures or BibTeX.
+\documentclass[UTF8,fontset=fandol,a4paper,11pt]{ctexart}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,booktabs,array,longtable,tabularx}
+\usepackage{xcolor,listings,enumitem}
+\usepackage[hyphens]{url}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,urlcolor=blue!55!black,citecolor=blue!55!black]{hyperref}
+\setlength{\emergencystretch}{3em}
+\setlist{nosep,leftmargin=2em}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,columns=fullflexible,
+  keepspaces=true,showstringspaces=false,frame=single,rulecolor=\color{black!20},
+  backgroundcolor=\color{black!3},aboveskip=0.8em,belowskip=0.8em}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\N}{\mathcal{N}}
+\newcommand{\codeversion}{6fdd4216c19587921f4cb048625c7444d2e9b114}
+\title{以 WRF 為條件的 Flow Matching 日降雨生成\\
+\large 方法規格、兩組起始分布實驗與程式重現說明}
+\author{研究進度報告／供指導教授討論與論文撰寫使用}
+\date{2026 年 12 月 22 日}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+本研究以 WRF 氣象預報為條件，利用 conditional Flow Matching 生成與
+TCCIP 網格一致的日降雨 ensemble。當前基準方法在 $\log(0.1+r)$ 空間
+訓練及積分，使用具備下採樣、上採樣及 skip connections 的 CNN
+encoder-decoder 估計時間相依速度場。模型接收當前降雨狀態、TCCIP
+網格缺值指標與四十一個 WRF 條件通道，共四十三個空間輸入通道。
+目前比較標準常態與 WRF-centered Gaussian 兩種起始分布，後者的
+共同變異數由訓練期全域 log 殘差 MSE 估計。兩組程式已推送至
+GitHub，並以固定版本提交 Slurm、開始訓練；尚無新版全年預測評估結果。
+本文記錄已實作方法、待完成評估、既有觀察，以及老師可實際執行的步驟。
+\end{abstract}
+
+\section{研究目標與目前範圍}
+令 $z_d(s)$ 表示日期 $d$、位置 $s$ 的 WRF 日雨量，$y_d(s)$ 表示
+相同日期與位置的 TCCIP 日雨量，單位皆為 mm/day。研究目標是由
+當日 WRF 多變量場 $c_d$ 生成完整空間場的條件分布，而非僅預測單一平均場：
+\[
+  \widehat Y_d^{(m)}\sim P_\theta(\,\cdot\mid c_d),\qquad m=1,\ldots,M.
+\]
+這是以已對齊至 TCCIP 網格的 WRF 條件進行降雨分布生成與訂正；
+實際網格對齊不是由速度場另行完成。不同位置的 Gaussian 初始噪音
+在當前版本中獨立，生成場的空間結構則由條件與卷積速度場學習。
+
+流程分為資料預處理、Flow Matching 訓練、ODE 生成及機率預測評估。
+本次比較只改變起始分布，兩組皆以全部 WRF 條件輸入相同的速度網路；
+uninformative 指起始分布，\emph{不代表速度場不使用 WRF 條件}。
+
+\section{資料、切分與缺值表示}
+\subsection{時間及空間範圍}
+資料涵蓋 1980--2022 年，共 15,706 天；切分如下。
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+用途 & 年份 & 日期數\\ \midrule
+訓練 & 1980--2020 & 14,976\\
+驗證 & 2021 & 365\\
+測試 & 2022 & 365\\ \bottomrule
+\end{tabular}
+\end{center}
+張量的空間軸順序為高 $H=80$、寬 $W=60$；若以寬乘高表示即
+$60\times80$。固定 TCCIP domain 的有效位置集合記為 $S$，
+$|S|=1412$。Loss 與評估只在此集合計算。當前條件資料延續同一
+domain，未使用有效位置之外的 WRF 背景；網格外的 value 填零、
+missing indicator 設為一。
+
+\subsection{雨量與其他變量的轉換}
+對 WRF 及 TCCIP 日雨量皆使用
+\begin{equation}
+ T(r)=\log(0.1+r),\qquad r\geq0.
+ \label{eq:transform}
+\end{equation}
+常數 nugget 固定為 $0.1$，不另做雨量標準化，也不對零值隨機化。
+當前日雨量直接取既有日累積 WRF 陣列，不額外再乘二十四。
+磁碟保存物理雨量，loader 在載入時做一次式~\eqref{eq:transform}。
+
+其餘二十個 WRF 變量各使用訓練期、有效位置上的觀測值估計
+平均數 $\mu_j$ 與母體標準差 $a_j$。令 $m_{djs}=1$ 表示該原始值缺失，則
+\[
+ v_{djs}=\begin{cases}
+ (w_{djs}-\mu_j)/a_j,&m_{djs}=0,\\
+ 0,&m_{djs}=1.
+ \end{cases}
+\]
+現有資料的缺值判定為非有限值或 sentinel 值 $\leq-900$。
+缺值指標由原始未補值資料取得，而非從標準化後是否為零判定。
+例如，圖內壓力層資料缺值時 $(v,m)=(0,1)$；觀測值恰好等於
+訓練平均數時為 $(0,0)$。因此兩種零在模型輸入上可以區分。
+
+\subsection{四十三個模型輸入通道}
+WRF condition 依序為
+\[
+ c_d=\big[T(z_d),v_{d1},m_{d1},\ldots,v_{d20},m_{d20}\big],
+ \qquad 1+20\times2=41\text{ channels}.
+\]
+速度場實際輸入為 $[x_t,m^{\mathrm{TCCIP}},c_d]$，共四十三個通道。
+$x_t$ 為當前 flow state，並非將測試真值 TCCIP 當成 condition。
+此版 $m^{\mathrm{TCCIP}}=1-\mathbf{1}_S$ 為固定 domain 的缺值指標，
+不是依當天未知真值建立的 mask。時間 $t$ 另以 embedding 提供。
+
+磁碟上的條件陣列為 $[15706,41,1412]$；loader 還原為
+$[B,41,80,60]$。另外兩個通道在訓練或積分時動態組合，
+不預先把 TCCIP 真值拼入生成條件。
+
+\section{兩組起始分布}
+令 $x_1=T(y_d)\in\R^{1412}$，$\epsilon\sim\N(0,I)$。
+\subsection{Standard Gaussian：uninformative initial}
+\begin{equation}
+ x_0=\epsilon,\qquad p_0=\N(0,I).
+\end{equation}
+這是 log 空間的標準常態，不是物理雨量空間的常態。
+
+\subsection{WRF-based：informative initial}
+\begin{equation}
+ x_0=T(z_d)+\sigma\epsilon,\qquad
+ p_0(\,\cdot\mid c_d)=\N(T(z_d),\sigma^2 I).
+ \label{eq:informative}
+\end{equation}
+以訓練期集合 $D_{\rm tr}$ 的全域 log 殘差估計
+\begin{equation}
+ \widehat\sigma^2=\frac{1}{|D_{\rm tr}|\,|S|}
+ \sum_{d\in D_{\rm tr}}\sum_{s\in S}
+ \big[T(z_d(s))-T(y_d(s))\big]^2
+ =2.8519295291.
+ \label{eq:variance}
+\end{equation}
+因此 $\widehat\sigma=1.6887656821$。MSE 對應變異數，RMSE 對應
+標準差；這是殘差二階矩，未先扣除殘差平均數，故包含 bias 的貢獻。
+尺度在訓練前固定，沒有每日、逐位置或雨強分組的 variance table，
+也不使用 EMA／sigma scheduler。驗證與測試真值不參與式~\eqref{eq:variance}。
+
+先前考慮過每日 RMSE，但新日期生成時沒有當日 TCCIP，故目前採全域
+估計作為可實際使用的基準。研究者觀察既有全域 RMSE 實驗的
+calibration 呈現變異不足；大量乾燥樣本對共用尺度的影響是待檢驗解釋，
+不能直接視為已確認的因果機制，亦不是目前新版模型的結果。
+
+\section{Linear conditional path 與訓練 loss}
+本方法使用 Flow Matching 的條件路徑回歸觀點\cite{lipman2023}。
+給定 $x_0,x_1$，抽 $t\sim\mathrm{Uniform}(0,1)$，定義
+\begin{equation}
+ x_t=(1-t)x_0+t x_1,\qquad \dot{x}_t=x_1-x_0.
+ \label{eq:path}
+\end{equation}
+若 $x_0\mid c\sim\N(\mu(c),\Sigma(c))$，且初始噪音與資料終點在
+給定 $c$ 下獨立，則對 $t<1$，
+\[
+ x_t\mid(x_1,c)\sim\N\big((1-t)\mu(c)+t x_1,(1-t)^2\Sigma(c)\big).
+\]
+此 Gaussian conditional path 在終點退化為 $x_1$；本版沒有額外
+終點噪音 $\sigma_{\min}>0$。沿著式~\eqref{eq:path} 的條件速度為
+$x_1-x_0$。速度場 $u_\theta$ 的訓練目標為
+\begin{equation}
+ \mathcal L(\theta)=\E\left[
+  \frac{1}{|S|}\sum_{s\in S}
+  \big\{u_\theta(x_t,t,c_d,m^{\rm TCCIP})(s)-(x_1(s)-x_0(s))\big\}^2
+ \right].
+\end{equation}
+每個 training case 抽一個 Gaussian start，與終點配成一對，並共享給
+八個獨立時間樣本。訓練時不需透過完整 ODE 軌跡反向傳播。
+兩種 prior 對應不同回歸問題與 target 尺度，不能僅依兩組 FM validation
+loss 的絕對大小判定哪種生成分布較佳，必須比較最終預測評估。
+
+\section{速度場架構與訓練設定}
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+階段 & 空間大小 & 通道數\\ \midrule
+模型輸入 & $80\times60$ & 43\\
+Encoder 0 & $80\times60$ & 32\\
+Encoder 1 & $40\times30$ & 64\\
+Encoder 2 & $20\times15$ & 128\\
+Encoder 3 & $10\times7$ & 256\\
+Decoder 2 & $20\times15$ & 128\\
+Decoder 1 & $40\times30$ & 64\\
+Decoder 0 & $80\times60$ & 32\\
+Velocity head & $80\times60$ & 1\\ \bottomrule
+\end{tabular}
+\end{center}
+每個 block 含兩個 $3\times3$ convolution、GroupNorm、GELU 與
+dropout。下採樣使用 average pooling，上採樣使用 bilinear interpolation
+至相對應 skip feature 的精確大小，再串接 skip features；因此可處理
+$15\to7$ 的奇數尺寸。時間 embedding 注入各 encoder level。
+模型共 \textbf{2,049,697 個可訓練參數}。這裡的 encoder-decoder 是
+速度場本身，與舊實驗用來決定 initial field 的獨立 encoder 不同。
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+設定 & 兩組共用值\\ \midrule
+Optimizer & AdamW\\
+Initial learning rate / weight decay & $10^{-3}$ / $10^{-5}$\\
+LR schedule & cosine，最低為初始值 $0.01$ 倍\\
+Batch size / time samples per case & 32 / 8\\
+最大 epochs / early-stop patience & 3000 / 100\\
+Dropout / training seed & 0.1 / 42\\
+Validation MC replicates & 8，每 epoch 重新抽樣\\
+Checkpoint selection & 最低 validation FM loss\\ \bottomrule
+\end{tabular}
+\end{center}
+兩組使用相同初始化 seed、資料切分與訓練設定；目前僅一個 seed。
+關閉 dropout 的 train MC 診斷使用固定抽取的 $25\%$ 訓練資料。
+每筆 Slurm 工作配置一張 GPU、八個 CPU、32 GB RAM、二十四小時；
+3000 是最大 epoch 數，不保證在 wall-time limit 前達到。
+目前 trainer 沒有自動續訓機制，若超時需另處理 checkpoint continuation。
+
+\section{生成與物理雨量輸出}
+由所選起始分布抽樣，解
+\[
+ \frac{dx_t}{dt}=u_\theta(x_t,t,c_d,m^{\rm TCCIP}),\qquad t\in[0,1].
+\]
+採 classical RK4、一百步（每步四次速度場評估），預設每個測試日期
+生成 $M=1000$ 個成員。WRF condition 在積分期間固定。所有中間
+狀態維持 log scale，允許負值；僅在最終輸出轉換為
+\[
+ \widehat y^{(m)}_d(s)=\max\{\exp(x^{(m)}_1(s))-0.1,0\}.
+\]
+這個最終截零規則是方法的一部分，需在論文中明述。
+單純 log 轉換不會消除雨量在零的 point mass；其對應 log 值為
+$\log(0.1)$。如何以隨機化處理此點質量、是否改善生成與 calibration，
+是另一個後續比較主題，當前版本尚未實作。
+
+\section{評估 protocol 與尚待整合項目}
+\label{sec:evaluation}
+正式比較在原始 mm/day 空間、相同測試日期及有效位置進行，
+先逐日計算，再以等日期權重彙總。2022 全年共有
+$365\times1412=515380$ 個 date--location cases。Raw WRF 作共同 baseline。
+
+\subsection{Ensemble-mean MSE 與 pointwise CRPS}
+令 $\bar y_{ds}=M^{-1}\sum_m\widehat y^{(m)}_{ds}$，則
+\[
+ \mathrm{MSE}=\frac{1}{|D_{\rm te}||S|}\sum_{d,s}(\bar y_{ds}-y_{ds})^2.
+\]
+先在物理雨量空間平均 ensemble，再算誤差；不使用 member-wise
+MSE 的平均或 log 平均的反轉換。每個 date--location 的 empirical CRPS 為
+\[
+ \mathrm{CRPS}_{ds}=\frac1M\sum_m|\widehat y^{(m)}_{ds}-y_{ds}|
+ -\frac{1}{2M^2}\sum_{m,n}|\widehat y^{(m)}_{ds}-\widehat y^{(n)}_{ds}|.
+\]
+這是 $M^2$ denominator 的 empirical estimator，不是 fair CRPS。
+保留每日分數、各位置時均與地圖，不能將不同日期的 members 混成一個分布。
+
+\subsection{Energy Score 與 Variogram Score}
+令 $\|a\|_S=\sqrt{|S|^{-1}\sum_s a_s^2}$，現有工具的 ES 使用
+\[
+ \mathrm{ES}_d=\frac1M\sum_m\|\widehat Y_d^{(m)}-Y_d\|_S
+ -\frac12\widehat\E_{m\ne n}\|\widehat Y_d^{(m)}-\widehat Y_d^{(n)}\|_S,
+\]
+spread term 以每日 50,000 組 distinct member pairs 的 Monte Carlo 估計，
+並固定 RNG convention。這個 RMS norm 與未縮放 Euclidean norm 的數值不同。
+
+Variogram score 用來補充檢視空間相依結構\cite{scheuerer2015}。
+現有實作令 $p=0.5$，使用經緯度 Euclidean 距離不超過 $0.25$ 度的
+位置對 $\mathcal P$，以正規化 inverse-distance weights $w_{ij}$ 計分。
+令 $a_m=|\widehat y^{(m)}_i-\widehat y^{(m)}_j|^p$，其有限 ensemble 修正版為
+\[
+ \mathrm{VS}_d=\sum_{(i,j)\in\mathcal P}w_{ij}
+ \left[\big(|y_i-y_j|^p-\bar a\big)^2-\frac{s_a^2}{M}\right],
+\]
+其中 $s_a^2$ 為 $a_m$ 的樣本變異數。此修正與一般 plug-in VS 不同，
+數值可能為負；正式結果表需完整記錄 estimator。
+
+\subsection{Marginal calibration}
+對 nominal central coverage $\alpha\in\{0,0.01,\ldots,1\}$，由每個
+date--location 自身的 ensemble 建立區間
+$[q_{(1-\alpha)/2},q_{(1+\alpha)/2}]$，計算 pooled coverage
+\[
+ C(\alpha)=\frac{1}{|D_{\rm te}||S|}\sum_{d,s}
+ \mathbf1\{y_{ds}\in[q_{(1-\alpha)/2},q_{(1+\alpha)/2}]\}.
+\]
+此為一般 physical coverage 的定義。既有程式也有處理零值 ties 的
+fractional-weighted calibration；兩者應分別命名，不可混用面積數值。
+正式主表採哪一版仍需定案。可另報 randomized PIT 作補充診斷，
+但 pooled calibration 不能單獨證明各位置、各雨強下皆校準良好。
+
+目前新 inference 保存 samples、真值、平均與標準差；尚未自動串接
+完整評估。上述 estimator 來自既有工具，後續需核對新輸出介面、
+統一設定並保存 evaluation metadata，才會產生新版正式比較表。
+
+\section{目前進度與歷史結果的使用界線}
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+實驗 & Slurm Job ID & 狀態（本次檢查時）\\ \midrule
+WRF-based informative & 65032 & 已開始訓練\\
+Standard Gaussian uninformative & 65033 & 已開始訓練\\ \bottomrule
+\end{tabular}
+\end{center}
+兩組皆使用固定程式版本 \texttt{6fdd421}。2026-12-22 14:53（臺北時間）
+檢查的日誌已達 epoch 9，兩份 error log 為空；此為一次進度快照，
+不是訓練完成證明。新版通過五項自動測試與兩種 prior 的真實資料
+forward/backward、checkpoint 重載、短程 RK4 檢查。
+
+供背景參考，舊版全年實驗曾有以下結果：
+\begin{center}
+\begin{tabular}{lrrrr}
+\toprule
+舊版方法 & MSE & CRPS & ES & VS\\ \midrule
+Raw WRF &154.5191&4.4443&8.8264&2.0390\\
+afm005 &98.0299&2.4248&4.6900&0.8858\\
+afm039 &96.3886&2.4484&4.7416&0.8668\\ \bottomrule
+\end{tabular}
+\end{center}
+來源為舊海報包的 \path{package_metadata.json}。這些不是目前
+四十三通道 encoder-decoder 的結果；輸入與架構不同，不併入新版
+比較表，也不據此宣稱新版方法優於 baseline。舊版零值半常態實驗
+亦屬另一個資料 protocol，應獨立呈現。
+
+\section{GitHub 與可重現執行方式}
+\subsection{固定版本與取得程式}
+Repository：\url{https://github.com/chengggg2001/bias_correction_conditional_FM}
+
+本次兩個工作固定使用完整 commit：
+\begin{center}\small\texttt{\codeversion}\end{center}
+\noindent
+固定版本連結：\url{https://github.com/chengggg2001/bias_correction_conditional_FM/tree/6fdd4216c19587921f4cb048625c7444d2e9b114}。
+若 repo 存取需要授權，老師須先取得權限。資料與 checkpoint 不包含在 GitHub，
+clone 不會自動取得 TCCIP／WRF 陣列。
+
+\begin{lstlisting}
+git clone https://github.com/chengggg2001/bias_correction_conditional_FM.git
+cd bias_correction_conditional_FM
+git checkout 6fdd4216c19587921f4cb048625c7444d2e9b114
+\end{lstlisting}
+
+\subsection{不需研究資料：執行程式測試}
+可在 Python 3.12 環境安裝此次使用的核心版本後執行：
+\begin{lstlisting}
+python -m pip install torch==2.7.1 numpy==1.26.4 matplotlib==3.10.6
+OMP_NUM_THREADS=2 python -m unittest discover \
+  -s tests -p test_log_rain_flow.py -v
+\end{lstlisting}
+此路徑可在 CPU 執行，不需要 Slurm 或 TCCIP／WRF 檔案；它驗證
+缺值通道、prior scale、masked loss、encoder-decoder 與積分介面。
+GPU 訓練環境則需另裝與所在系統 CUDA／driver 相容的 PyTorch build。
+
+\subsection{取得資料後：真實資料 preflight}
+可請研究者另提供已準備的完整資料目錄
+\path{log_flow_41ch_20261222/}，包含 metadata、conditions、TCCIP、
+split、normalization 與座標檔；不要只搬 condition 陣列。
+檔案 SHA-256 與 metadata hash 會在程式中核對。若要從原始陣列重建，
+還需要既有 validated daily-accumulation base dataset 與原始未補值 WRF，
+目前 repo 不含完整 raw NetCDF 到此資料包的重建流程。
+
+\begin{lstlisting}
+python scripts/prepare_log_rain_flow_data.py \
+  --base-dir /path/to/daily_accumulation_20261204 \
+  --raw-wrf /path/to/wrf_21ch_xesmf_bilinear_float16.npy \
+  --output-dir /path/to/NEW_log_flow_41ch
+\end{lstlisting}
+若直接取得已備妥資料包，無須重建。以下以本機新路徑建立兩份 config；
+保留版本化 config，不直接修改它們。
+\begin{lstlisting}
+export FLOW_DATA=/absolute/path/to/log_flow_41ch_20261222
+export FLOW_RUNS=/absolute/path/to/my_log_flow_runs
+python - <<'PY'
+import hashlib, json, os
+from pathlib import Path
+data = Path(os.environ['FLOW_DATA']).resolve()
+runs = Path(os.environ['FLOW_RUNS']).resolve()
+Path('local_configs').mkdir(exist_ok=True)
+digest = hashlib.sha256((data/'metadata.json').read_bytes()).hexdigest()
+for prior in ('wrf_global', 'uninformative'):
+    config = json.loads(Path(f'configs/log_flow_{prior}.json').read_text())
+    config.update(dataset_dir=str(data), dataset_metadata_sha256=digest,
+                  output_dir=str(runs/prior))
+    Path(f'local_configs/{prior}.json').write_text(json.dumps(config, indent=2))
+PY
+python scripts/train_log_rain_flow.py \
+  --config local_configs/wrf_global.json --check-only
+python scripts/check_log_rain_flow.py \
+  --config local_configs/wrf_global.json \
+  --output /tmp/log_flow_preflight.json
+\end{lstlisting}
+Preflight 只用少量資料及未訓練網路，不是正式訓練成績。
+
+\subsection{正式訓練：Slurm 範例}
+目前正式 trainer 要求 allocated CUDA Slurm job，無法直接在一般 CPU
+終端執行完整訓練。老師若有 Slurm GPU 環境，可在啟用對應 Python
+環境後，替換下列 partition/account/qos；路徑範例假設無空白。
+\begin{lstlisting}
+mkdir -p logs
+FLOW_REPO="$PWD"
+FLOW_PYTHON="$(command -v python)"
+for prior in wrf_global uninformative; do
+  sbatch --partition=YOUR_PARTITION --account=YOUR_ACCOUNT \
+    --qos=YOUR_QOS --nodes=1 --ntasks=1 --gres=gpu:1 \
+    --cpus-per-task=8 --mem=32G --time=1-00:00:00 \
+    --chdir="$FLOW_REPO" --job-name="lf_${prior}" \
+    --output="$FLOW_REPO/logs/${prior}_%j.out" \
+    --error="$FLOW_REPO/logs/${prior}_%j.err" \
+    --wrap="OMP_NUM_THREADS=4 $FLOW_PYTHON -u $FLOW_REPO/scripts/train_log_rain_flow.py --config $FLOW_REPO/local_configs/${prior}.json"
+done
+\end{lstlisting}
+此為其他環境的手動範例，不含原叢集 launcher 的防重複提交紀錄。
+原叢集的 \path{submit_log_rain_flow.py} 另固定了 Python、資料與資源路徑，
+可保存 code archive、config hash 與 Job ID；搬到其他主機時不能直接照用。
+不同 code revision 應建立新實驗目錄。不要在老師的測試 clone 中
+不加檢查地使用 \texttt{--push --submit}。
+
+\subsection{訓練後生成與後續評估}
+使用選定的 best checkpoint，以另一筆 CUDA Slurm allocation 執行：
+\begin{lstlisting}
+python scripts/infer_log_rain_flow.py \
+  --checkpoint /path/to/my_log_flow_runs/wrf_global/best.pt \
+  --output-dir /path/to/NEW_inference_wrf_global \
+  --samples 1000 --steps 100 --chunk 32
+\end{lstlisting}
+checkpoint 保存當時的 config、prior 與資料路徑。若搬移至其他主機，
+此版本 inference 會依 checkpoint 中的資料路徑載入，應維持相同路徑
+或先加入明確的 path override，不能只改新的 JSON config。推論拒絕
+覆蓋既有日期目錄；完整年度推論需要 Slurm GPU。新輸出仍需依
+第~\ref{sec:evaluation} 節完成評估整合。
+
+\appendix
+\section{本次工作監看與檔案位置}
+實驗目錄：
+\begin{lstlisting}
+/home/peter102723/test/afm_grid_setup/experiments/log_flow_20261222_synced
+\end{lstlisting}
+\begin{lstlisting}
+squeue -j 65032,65033
+cd /home/peter102723/test/afm_grid_setup/experiments/log_flow_20261222_synced
+tail -n 50 -f logs/lf_informative_65032.out logs/lf_uninformative_65033.out
+tail -n 50 logs/lf_informative_65032.err logs/lf_uninformative_65033.err
+\end{lstlisting}
+\texttt{Ctrl+C} 僅停止 tail，不會取消訓練。實驗目錄保存
+\path{submission_state.json}、兩份 config、sbatch、log 及固定 source archive；
+訓練結果在 \path{runs/wrf_global/} 與 \path{runs/uninformative/}。
+
+\section{下一階段論文素材}
+待兩組訓練與全年生成完成後，補齊同一 protocol 的五項評估、
+CRPS 空間圖、marginal calibration、代表性乾／濕／強降雨案例及模型比較。
+初步比較只含單一 training seed；若要討論穩健性及顯著差異，
+需另規劃多 seed 或保留時空相依的 uncertainty analysis。
+本文件為進度與方法稿，尚非完整結果論文。
+
+\begin{thebibliography}{9}
+\bibitem{lipman2023}
+Y. Lipman et al. (2023).
+\emph{Flow Matching for Generative Modeling}. ICLR.
+\url{https://arxiv.org/abs/2210.02747}.
+\bibitem{scheuerer2015}
+M. Scheuerer and T. M. Hamill (2015).
+\emph{Variogram-Based Proper Scoring Rules for Probabilistic Forecasts of
+Multivariate Quantities}. Monthly Weather Review, 143, 1321--1334.
+\url{https://doi.org/10.1175/MWR-D-14-00269.1}.
+\end{thebibliography}
+\end{document}

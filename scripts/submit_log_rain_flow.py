@@ -9,11 +9,12 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PRIORS = ('wrf_global', 'uninformative')
-DEFAULT_DIR = Path('/home/peter102723/test/afm_grid_setup/experiments/log_flow_20261222')
+DEFAULT_DIR = Path('/home/peter102723/test/afm_grid_setup/experiments/log_flow_full_grid_20261222')
 PYTHON = '/home/peter102723/.conda/envs/bclab/bin/python'
 
 
@@ -25,6 +26,44 @@ def write_json(path, value):
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(value, indent=2) + '\n')
     temporary.replace(path)
+
+
+def active_job_ids():
+    # Querying the whole active queue also works when a requested ID has already
+    # completed; squeue --jobs can error on old IDs on some installations.
+    response = run(['squeue', '--noheader', '--format=%A'], capture_output=True, text=True)
+    return set(response.stdout.split())
+
+
+def cancel_replaced_jobs(directory, state, requested, *, wait_seconds=180):
+    requested = sorted({str(int(value)) for value in requested})
+    if any(int(value) <= 0 for value in requested):
+        raise ValueError('Replacement Job IDs must be positive')
+    previous = state.get('replacement', {}).get('requested_job_ids')
+    if previous is not None and previous != requested:
+        raise RuntimeError('Replacement IDs differ from the stored request')
+    live = sorted(set(requested) & active_job_ids())
+    record = state.setdefault('replacement', {})
+    record.update(requested_job_ids=requested, active_before_cancel=live,
+                  state='checking', checked_at_utc=datetime.now(timezone.utc).isoformat())
+    write_json(directory / 'submission_state.json', state)
+    if live:
+        # Save intent before cancellation. Failure stops all new submissions.
+        record['state'] = 'cancel_requested'
+        write_json(directory / 'submission_state.json', state)
+        run(['scancel', *live])
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        remaining = sorted(set(requested) & active_job_ids())
+        if not remaining:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Old jobs remain active; new jobs were not submitted: ' + ','.join(remaining))
+        time.sleep(3)
+    record.update(state='confirmed_absent_from_active_queue',
+                  confirmed_at_utc=datetime.now(timezone.utc).isoformat())
+    write_json(directory / 'submission_state.json', state)
+    print('[replacement] old jobs are no longer in the active queue: ' + ','.join(requested))
 
 
 def prepare(directory):
@@ -64,6 +103,9 @@ def prepare(directory):
         config['output_dir'] = str(directory / 'runs' / prior)
         config['git_commit'] = revision
         config['source_snapshot'] = str(snapshot)
+        dataset_meta = Path(config['dataset_dir']) / 'metadata.json'
+        if hashlib.sha256(dataset_meta.read_bytes()).hexdigest() != config['dataset_metadata_sha256']:
+            raise RuntimeError('Dataset metadata changed before submission preparation')
         config_path = directory / 'configs' / f'{prior}.json'
         write_json(config_path, config)
         script_path = directory / 'jobs' / f'{prior}.sbatch'
@@ -74,7 +116,7 @@ def prepare(directory):
         command = shlex.join([PYTHON, '-u', str(snapshot / 'scripts/train_log_rain_flow.py'),
                               '--config', str(config_path)])
         script_path.write_text(f'''#!/usr/bin/env bash
-#SBATCH --job-name=lf_{label}
+#SBATCH --job-name=lff_{label}
 #SBATCH --account=basic_iss
 #SBATCH --partition=defq
 #SBATCH --qos=basic_qos
@@ -113,7 +155,11 @@ def main():
     parser.add_argument('--experiment-dir', type=Path, default=DEFAULT_DIR)
     parser.add_argument('--submit', action='store_true')
     parser.add_argument('--push', action='store_true', help='Push origin HEAD before any submissions')
+    parser.add_argument('--cancel-jobs', nargs='+', type=int,
+                        help='Cancel these old jobs and confirm their exit before new submissions')
     args = parser.parse_args()
+    if args.cancel_jobs and not args.submit:
+        parser.error('--cancel-jobs requires --submit')
     directory = args.experiment_dir.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / '.submission.lock').open('a') as lock:
@@ -124,6 +170,8 @@ def main():
             state['pushed_at_utc'] = datetime.now(timezone.utc).isoformat()
             write_json(directory / 'submission_state.json', state)
         if args.submit:
+            if args.cancel_jobs:
+                cancel_replaced_jobs(directory, state, args.cancel_jobs)
             for prior in PRIORS:
                 job = state['jobs'][prior]
                 if job['state'] == 'submitted':

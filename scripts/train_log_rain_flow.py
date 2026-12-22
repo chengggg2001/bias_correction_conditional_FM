@@ -48,6 +48,8 @@ def load_config(path,*,verify_hashes=False):
         raise ValueError('The requested log-space WRF-conditioned CNN configuration changed')
     info=daily_rain_info(config['dataset_dir'],verify_hashes=verify_hashes,
                          expected_metadata_sha256=config['dataset_metadata_sha256'])
+    if config.get('dataset_schema', info['schema']) != info['schema']:
+        raise ValueError('Configured dataset schema does not match the prepared data')
     training=config['training']
     if training['train_time_samples']!=8 or training['fair_eval_interval']!=1:
         raise ValueError('Expected eight training times and fresh evaluation every epoch')

@@ -1,9 +1,9 @@
 {
   "schema": "log_rain_flow_experiment_v1",
-  "experiment": "log_flow_uninformative",
+  "experiment": "log_flow_full_grid_uninformative",
   "prior_type": "uninformative",
-  "dataset_dir": "/home/peter102723/test/afm_grid_setup/datasets/log_flow_41ch_20261222",
-  "dataset_metadata_sha256": "79f3a9591c7318faae4e8173d44a21583c3c85e3a08bd31163fda770dc5b190f",
+  "dataset_dir": "/home/peter102723/test/afm_grid_setup/datasets/log_flow_full_grid_20261222",
+  "dataset_metadata_sha256": "b97beb56b694d4207629f394e6d70564336a98f45578b1bd9b59331b2521b78a",
   "rain_space": "log",
   "rain_transform": "log(0.1+r)",
   "velocity_condition": "wrf",
@@ -34,5 +34,6 @@
     "samples": 1000,
     "chunk": 32
   },
-  "output_dir": "/home/peter102723/test/afm_grid_setup/experiments/log_flow_20261222/runs/uninformative"
+  "output_dir": "/home/peter102723/test/afm_grid_setup/experiments/log_flow_full_grid_20261222/runs/uninformative",
+  "dataset_schema": "log_rain_flow_full_grid_v2"
 }

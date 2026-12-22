@@ -12,6 +12,7 @@ from torch.utils.data import Dataset
 
 
 SCHEMA = 'log_rain_flow_41ch_v1'
+FULL_GRID_SCHEMA = 'log_rain_flow_full_grid_v2'
 LOG_OFFSET = 0.1
 
 
@@ -30,7 +31,7 @@ def daily_rain_info(directory, *, verify_hashes=False, expected_metadata_sha256=
     if expected_metadata_sha256 is not None and actual != expected_metadata_sha256:
         raise ValueError('Daily dataset metadata differs from the experiment/checkpoint')
     info = json.loads(path.read_text())
-    if info.get('schema') != SCHEMA or info.get('status') != 'ready':
+    if info.get('schema') not in (SCHEMA, FULL_GRID_SCHEMA) or info.get('status') != 'ready':
         raise ValueError('A validated daily-rain dataset is required')
     if info.get('zero_randomization') is not False or info.get('log_offset') != LOG_OFFSET:
         raise ValueError('Unexpected target randomization or log offset')
@@ -60,13 +61,17 @@ class DailyRainDataset(Dataset):
     """41 WRF channels: daily rain -> log, then interleaved standardized value/missing01.
 
     Targets are log(0.1 + original daily TCCIP). No fresh or frozen zero jitter
-    is applied. Values are zero outside the domain; missing indicators are one.
+    is applied. The full-grid v2 dataset retains every WRF cell and already
+    stores log rain. Legacy v1 has land-only conditions and is not reinterpreted.
     """
     def __init__(self,directory,indices,*,expected_metadata_sha256=None):
         self.info = daily_rain_info(directory,expected_metadata_sha256=expected_metadata_sha256)
         self.directory = Path(self.info['directory'])
         self.indices = np.asarray(indices,dtype=np.int64)
         self.mask = np.load(self.directory/'tccip_005_valid_mask.npy').astype(bool)
+        self.full_grid = self.info['schema'] == FULL_GRID_SCHEMA
+        if self.full_grid and self.info['wrf_condition_layout'].get('rain_already_log') is not True:
+            raise ValueError('Full-grid v2 conditions must contain already-log rainfall')
         if np.any(self.indices < 0) or np.any(self.indices >= self.info['dates']):
             raise ValueError('Dataset index is outside the daily calendar')
         self.conditions = None
@@ -82,12 +87,23 @@ class DailyRainDataset(Dataset):
 
     def __getitem__(self,item):
         if self.conditions is None:
-            self.conditions = np.load(self.directory/'wrf_conditions_valid.npy',mmap_mode='r')
-            self.targets = np.load(self.directory/'tccip_005_vector.npy',mmap_mode='r')
-            if (self.conditions.shape != (self.info['dates'],41,int(self.mask.sum()))
+            condition_file = 'wrf_conditions_full_grid.npy' if self.full_grid else 'wrf_conditions_valid.npy'
+            target_file = 'tccip_log_valid.npy' if self.full_grid else 'tccip_005_vector.npy'
+            self.conditions = np.load(self.directory/condition_file,mmap_mode='r')
+            self.targets = np.load(self.directory/target_file,mmap_mode='r')
+            condition_shape = ((self.info['dates'],41,*self.mask.shape) if self.full_grid
+                               else (self.info['dates'],41,int(self.mask.sum())))
+            if (self.conditions.shape != condition_shape
                     or self.targets.shape != (self.info['dates'],int(self.mask.sum()))):
                 raise ValueError('Prepared data tensor shapes disagree with metadata')
         index = int(self.indices[item])
+        if self.full_grid:
+            condition = np.array(self.conditions[index],dtype=np.float32,copy=True)
+            target = np.array(self.targets[index],dtype=np.float32,copy=True)
+            if not np.isfinite(condition).all() or not np.isfinite(target).all():
+                raise ValueError('Nonfinite full-grid model data')
+            # No TCCIP mask, log transform, or re-standardization of WRF here.
+            return torch.from_numpy(condition), torch.from_numpy(target)
         values = np.array(self.conditions[index],dtype=np.float32,copy=True)
         values[0] = rain_to_log(values[0]).astype(np.float32)
         target = rain_to_log(self.targets[index]).astype(np.float32)

@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from model.log_flow_data import DailyRainDataset, GlobalGaussianPrior
+from model.log_flow_data import DailyRainDataset, GlobalGaussianPrior, FULL_GRID_SCHEMA
 from scripts.train_log_rain_flow import load_config, make_components, batch_loss, checkpoint
 from scripts.infer_log_rain_flow import integrate
 from model.LogRainFlow import LogRainVelocityUNet
@@ -26,7 +26,8 @@ def check(config_path):
     assert tuple(condition.shape) == (1, 41, 80, 60)
     assert torch.all((condition[:, 2::2] == 0) | (condition[:, 2::2] == 1))
     assert torch.all(condition[:, 1::2][condition[:, 2::2].bool()] == 0)
-    assert torch.all(condition[:, 2::2, ~mask] == 1)
+    if info['schema'] != FULL_GRID_SCHEMA:
+        assert torch.all(condition[:, 2::2, ~mask] == 1)
     cases = {}
     for kind in ('uninformative', 'wrf_global'):
         prior = GlobalGaussianPrior.from_info(kind, mask, info)

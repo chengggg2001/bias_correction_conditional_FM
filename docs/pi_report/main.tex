@@ -419,13 +419,16 @@ These numbers come from the historical poster package's
 not be presented as current-model performance. Historical half-normal zero
 randomization experiments also constitute a separate data protocol.
 
-\section{GitHub and Reproduction Guide}
-\subsection{Obtaining and updating the code}
-The code is available at
+\section{GitHub and Execution Guide}
+The workflow can be executed stage by stage or through a single end-to-end
+entry. The instructions below cover code download, local data configuration,
+training, generation, and evaluation. The prepared dataset is supplied
+separately and is not included in the GitHub repository.
+
+\subsection{Download or update the code}
+Repository:
 \url{https://github.com/chengggg2001/bias_correction_conditional_FM}.
-Use the \texttt{main} branch for the latest published code and instructions.
-If the repository is private, access must first be granted to the user's
-GitHub account.
+Access to a private repository requires an authorized GitHub account.
 
 For the first download:
 \begin{lstlisting}
@@ -439,156 +442,141 @@ cd /path/to/bias_correction_conditional_FM
 git pull --ff-only origin main
 \end{lstlisting}
 
-Data arrays and checkpoints are not included in GitHub. The researcher
-will provide the prepared full-grid dataset separately. After obtaining
-the code and data, install the environment, set the local dataset and
-output paths, and follow the preflight and training steps below.
-
-\subsection{CPU tests without research data}
-In a Python 3.12 environment, install the core versions used here:
+\subsection{Set up the environment and data paths}
+Use Python 3.12 with a GPU-compatible PyTorch installation. The recorded
+core versions are PyTorch 2.7.1, NumPy 1.26.4, and Matplotlib 3.10.6.
+After activating the environment, install any missing core dependencies:
 \begin{lstlisting}
 python -m pip install torch==2.7.1 numpy==1.26.4 matplotlib==3.10.6
-OMP_NUM_THREADS=2 python -m unittest discover \
-  -s tests -p 'test_*log*flow*.py' -v
 \end{lstlisting}
-These eight tests require neither Slurm nor TCCIP/WRF arrays. They check
-full-grid conditioning, per-variable missingness, training-only normalization,
-prior scaling, masked loss, network behavior, and integration. GPU training requires an appropriate PyTorch build for the
-local CUDA and driver environment.
-
-\subsection{Data preparation and real-data preflight}
-Request the complete prepared \path{log_flow_full_grid_20261222/} directory,
-including metadata, conditions, TCCIP observations, splits, normalization,
-and coordinates. Its schema is \texttt{log\_rain\_flow\_full\_grid\_v2},
-with WRF conditions of shape $[15706,41,80,60]$. WRF rain and TCCIP model
-targets are already log-transformed; the loader must not transform them again.
-The code verifies file SHA-256 and metadata hashes.
-Rebuilding requires the original complete-grid WRF predictors, the physical
-daily WRF array, dates, TCCIP observations, mask, and coordinates in the
-source array directory. This repository does not contain a complete
-raw-NetCDF-to-prepared-data reconstruction pipeline.
-\begin{lstlisting}
-python scripts/prepare_full_grid_log_flow_data.py \
-  --source-dir /path/to/arrays_1980_2022 \
-  --output-dir /path/to/NEW_full_grid_dataset
-python scripts/audit_full_grid_log_flow_data.py \
-  --dataset-dir /path/to/NEW_full_grid_dataset
-\end{lstlisting}
-Skip rebuilding when using the prepared data package. To adapt both
-configurations to local paths without editing versioned configurations:
+The PyTorch build must be compatible with the cluster's CUDA drivers.
+Run the following from the repository root after receiving the complete
+\path{log_flow_full_grid_20261222/} dataset. Replace both absolute paths:
 \begin{lstlisting}
 export FLOW_DATA=/absolute/path/to/log_flow_full_grid_20261222
-export FLOW_RUNS=/absolute/path/to/my_log_flow_runs
+export FLOW_RUNS=/absolute/path/to/my_rainfall_experiments
+
 python - <<'PY'
-import hashlib, json, os
+import hashlib
+import json
+import os
 from pathlib import Path
+
 data = Path(os.environ['FLOW_DATA']).resolve()
 runs = Path(os.environ['FLOW_RUNS']).resolve()
-Path('local_configs').mkdir(exist_ok=True)
-meta = json.loads((data/'metadata.json').read_text())
+meta = json.loads((data / 'metadata.json').read_text())
 assert meta['schema'] == 'log_rain_flow_full_grid_v2'
-digest = hashlib.sha256((data/'metadata.json').read_bytes()).hexdigest()
+digest = hashlib.sha256((data / 'metadata.json').read_bytes()).hexdigest()
+Path('local_configs').mkdir(exist_ok=True)
+
 for prior in ('wrf_global', 'uninformative'):
-    config = json.loads(Path(f'configs/log_flow_{prior}.json').read_text())
-    config.update(dataset_dir=str(data), dataset_schema=meta['schema'],
-                  dataset_metadata_sha256=digest,
-                  output_dir=str(runs/prior))
-    Path(f'local_configs/{prior}.json').write_text(json.dumps(config, indent=2))
+    path = Path(f'configs/log_flow_{prior}.json')
+    config = json.loads(path.read_text())
+    config.update(
+        dataset_dir=str(data),
+        dataset_schema=meta['schema'],
+        dataset_metadata_sha256=digest,
+        output_dir=str(runs / prior)
+    )
+    Path(f'local_configs/{prior}.json').write_text(
+        json.dumps(config, indent=2)
+    )
 PY
+\end{lstlisting}
+The two local configurations select the WRF-based informative and standard
+Gaussian uninformative initial distributions, respectively. Keep all data
+files and their metadata together. Use the same activated environment and
+exported paths for the commands below.
+
+\subsection{Training code}
+Entry point: \path{scripts/train_log_rain_flow.py}.
+Run each experiment in an allocated CUDA Slurm job with the environment
+activated. The following commands train the informative and uninformative
+models, respectively:
+\begin{lstlisting}
 python scripts/train_log_rain_flow.py \
-  --config local_configs/wrf_global.json --check-only
-python scripts/check_log_rain_flow.py \
-  --config local_configs/wrf_global.json \
-  --output /tmp/log_flow_preflight.json
-\end{lstlisting}
-Preflight uses a small amount of real data with an untrained model; it does
-not measure trained predictive performance.
+  --config local_configs/wrf_global.json
 
-\subsection{End-to-end execution}
-The pipeline entry can submit training, generation and evaluation with one
-command. After preparing local configurations as above, use:
-\begin{lstlisting}
-python scripts/run_log_rain_flow_pipeline.py \
-  --configs local_configs/wrf_global.json local_configs/uninformative.json \
-  --output-dir /absolute/path/to/NEW_pipeline \
-  --slurm --partition YOUR_PARTITION --account YOUR_ACCOUNT --qos YOUR_QOS
+python scripts/train_log_rain_flow.py \
+  --config local_configs/uninformative.json
 \end{lstlisting}
-Slurm dependencies require successful training before each generation stage,
-and successful completion of both generations before shared evaluation.
-The final \path{evaluation/report.html} links to CSV and LaTeX comparison tables,
-daily rainfall maps, CRPS maps and calibration diagnostics. Intermediate
-checkpoints and ensembles are retained with provenance. Existing training
-jobs can instead be followed using \texttt{--skip-training} and
-\texttt{--after-training}, without restarting training.
+Each run writes \path{best.pt}, \path{history.json}, \path{loss_curve.png},
+and \path{run_status.json} under its configured output directory.
+The best checkpoint is selected by validation FM loss.
 
-\subsection{Manual Slurm training alternative}
-The current trainer requires an allocated CUDA Slurm job. After activating
-the Python environment, adapt the partition, account, and QoS below.
-The example assumes paths without spaces.
-\begin{lstlisting}
-mkdir -p logs
-FLOW_REPO="$PWD"
-FLOW_PYTHON="$(command -v python)"
-for prior in wrf_global uninformative; do
-  sbatch --partition=YOUR_PARTITION --account=YOUR_ACCOUNT \
-    --qos=YOUR_QOS --nodes=1 --ntasks=1 --gres=gpu:1 \
-    --cpus-per-task=8 --mem=32G --time=1-00:00:00 \
-    --chdir="$FLOW_REPO" --job-name="lff_${prior}" \
-    --output="$FLOW_REPO/logs/${prior}_%j.out" \
-    --error="$FLOW_REPO/logs/${prior}_%j.err" \
-    --wrap="OMP_NUM_THREADS=4 $FLOW_PYTHON -u $FLOW_REPO/scripts/train_log_rain_flow.py --config $FLOW_REPO/local_configs/${prior}.json"
-done
-\end{lstlisting}
-This manual example does not track repeated submissions. The original
-cluster's \path{submit_log_rain_flow.py} archives source and records config
-hashes and Job IDs, but hardcodes local Python paths and resources. It needs
-adaptation on another system. Use a new experiment directory for a different
-code revision; the original launcher's \texttt{--push --submit} should not
-be run unchanged in a test clone.
-
-\subsection{Generation after training}
-Within a separate CUDA Slurm allocation, run:
+\subsection{Generation code}
+Entry point: \path{scripts/infer_log_rain_flow.py}.
+After training, run generation in a CUDA Slurm allocation using the
+corresponding best checkpoint:
 \begin{lstlisting}
 python scripts/infer_log_rain_flow.py \
-  --checkpoint /path/to/my_log_flow_runs/wrf_global/best.pt \
-  --output-dir /path/to/NEW_inference_wrf_global \
-  --samples 1000 --steps 100 --chunk 32
-\end{lstlisting}
-Checkpoints store the training configuration, prior, and dataset path.
-Moving a checkpoint to another system requires retaining that path or adding
-an explicit inference path override; editing an external JSON alone does
-not change the checkpoint's stored path. Existing output-date directories
-are not overwritten. Full-year inference requires Slurm GPU allocation.
-For automatic evaluation, use the end-to-end entry. For manual stage
-execution, run \path{scripts/evaluate_log_rain_flow.py} on both completed
-inference directories using the protocol in Section~\ref{sec:evaluation}.
+  --checkpoint "$FLOW_RUNS/wrf_global/best.pt" \
+  --dataset-dir "$FLOW_DATA" \
+  --output-dir "$FLOW_RUNS/inference/wrf_global" \
+  --samples 1000 --steps 100 --chunk 32 --resume
 
-\appendix
-\section{Monitoring the Current Jobs}
-The following commands monitor the existing full-grid jobs; they do not
-submit additional experiments. Current experiment directory:
-\begin{lstlisting}
-/home/peter102723/test/afm_grid_setup/experiments/log_flow_full_grid_20261222
+python scripts/infer_log_rain_flow.py \
+  --checkpoint "$FLOW_RUNS/uninformative/best.pt" \
+  --dataset-dir "$FLOW_DATA" \
+  --output-dir "$FLOW_RUNS/inference/uninformative" \
+  --samples 1000 --steps 100 --chunk 32 --resume
 \end{lstlisting}
-\begin{lstlisting}
-squeue -j 65036,65037
-cd /home/peter102723/test/afm_grid_setup/experiments/log_flow_full_grid_20261222
-tail -n 50 -f logs/lff_informative_65036.out logs/lff_uninformative_65037.out
-tail -n 50 logs/lff_informative_65036.err logs/lff_uninformative_65037.err
-\end{lstlisting}
-Pressing \texttt{Ctrl+C} stops log viewing without canceling training.
-The experiment directory stores \path{submission_state.json}, configs,
-Slurm scripts, logs, and the frozen source archive. Training outputs are
-under \path{runs/wrf_global/} and \path{runs/uninformative/}.
+Generation uses RK4 with 100 steps and produces 1000 physical-rainfall
+samples per test date. The dataset override supports relocated data while
+retaining the checkpoint's expected metadata hash. The resume option
+verifies provenance and reuses completed dates with matching file hashes.
 
-\section{Next Deliverables for Manuscript Preparation}
-After training and full-year generation, prepare the five evaluation
-criteria under one protocol, spatial CRPS maps, calibration diagnostics,
-and representative dry, wet, and extreme-rainfall cases. The initial
-comparison uses one training seed. Claims of robustness or significant
-improvement require additional seeds or uncertainty analysis that preserves
-relevant temporal and spatial dependence. This document is a methods and
-progress report, not a completed results manuscript.
+\subsection{Evaluation code}
+Entry point: \path{scripts/evaluate_log_rain_flow.py}.
+After both generation runs finish, evaluate them together with raw WRF:
+\begin{lstlisting}
+python scripts/evaluate_log_rain_flow.py \
+  --inference-dirs \
+    "$FLOW_RUNS/inference/wrf_global" \
+    "$FLOW_RUNS/inference/uninformative" \
+  --labels wrf_global uninformative \
+  --arrays-dir "$FLOW_DATA" \
+  --output-dir "$FLOW_RUNS/evaluation"
+\end{lstlisting}
+Evaluation runs on CPU and checks that both methods use identical dates,
+targets, and data provenance. It reports ensemble-mean MSE, Energy Score,
+Variogram Score, pointwise CRPS, and physical marginal calibration area.
+Outputs include CSV and LaTeX comparison tables, CRPS and calibration
+plots, daily rainfall maps, and a local \path{report.html} index.
+
+\subsection{End-to-end code}
+Entry point: \path{scripts/run_log_rain_flow_pipeline.py}.
+As an alternative to manually running the three stages, submit the full
+workflow with one command. Replace the partition, account, and QoS with
+settings authorized on the destination cluster:
+\begin{lstlisting}
+python scripts/run_log_rain_flow_pipeline.py \
+  --configs \
+    local_configs/wrf_global.json \
+    local_configs/uninformative.json \
+  --output-dir "$FLOW_RUNS/end_to_end" \
+  --slurm \
+  --partition YOUR_PARTITION \
+  --account YOUR_ACCOUNT \
+  --qos YOUR_QOS
+\end{lstlisting}
+Choose this command instead of the manual stages when a complete new
+experiment is desired. It starts a new pair of training runs in the pipeline
+directory and connects training, generation, and evaluation through Slurm
+dependencies.
+Each generation starts only after its training succeeds; shared evaluation
+starts only after both generations succeed. The entry records source,
+configuration, checkpoint, and dataset provenance. It does not require
+pushing to the original researcher's GitHub repository.
+
+The final deliverables are under \path{end_to_end/evaluation/} beneath the
+chosen run directory, including \path{comparison.csv}, \path{comparison.tex},
+\path{mean_crps.png}, \path{calibration.png}, \path{rainfall_maps/}, and
+\path{report.html}. Use a new pipeline directory for a new experiment.
+To resume an existing pipeline with identical settings, add
+\texttt{--resume}; already recorded Slurm submissions are skipped rather
+than duplicated. Failed training jobs are not automatically resumed.
+
 
 \begin{thebibliography}{9}
 \bibitem{lipman2023}

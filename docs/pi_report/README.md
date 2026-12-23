@@ -2,7 +2,8 @@
 
 `main.tex` documents the full-grid WRF-conditioned log-rainfall experiments.
 It includes a TikZ architecture diagram, methods, evaluation definitions,
-GitHub links and CPU/data/Slurm reproduction examples. The training source
+a concise execution guide: clone/pull, data-path setup, standalone training,
+generation, evaluation, and the one-command end-to-end entry. The training source
 is fixed at `4cca39a8c5d76125028398b540e11141c5bd0e88` (jobs 65036/65037).
 Documentation changes do not modify running code snapshots. Predictive
 results remain pending; dates and progress statements are snapshots.
